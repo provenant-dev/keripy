@@ -6,8 +6,7 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
 from ..common import Parsery, printIdentifier, aliasInput, existingHby
 
@@ -25,16 +24,13 @@ parser.add_argument("--verbose", "-V", help="print JSON of all current events", 
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(status, **kwa)]
+    status(args)
 
 
-def status(tymth, tock=0.0, **opts):
+def status(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

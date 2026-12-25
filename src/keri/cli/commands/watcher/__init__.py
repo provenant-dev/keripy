@@ -5,6 +5,5 @@ keri.app.cli.commands.watcher Package
 
 """
 
-from .add import add, AddDoer
-from .adjudicate import AdjudicationDoer
+from .add import add, addWatched
 from .list import listWatchers

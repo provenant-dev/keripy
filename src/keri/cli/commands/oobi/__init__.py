@@ -8,4 +8,4 @@ keri.app.cli.commands.oobi package
 
 from .clean import list_oobis, oobis
 from .generate import generate
-from .resolve import OobiDoer
+from .resolve import resolveOobi

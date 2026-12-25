@@ -1,17 +1,16 @@
 import logging
 import os
-from collections import deque
 from types import SimpleNamespace
 import multicommand
 import pytest
 
 
-from hio.help import ogler
+from keri.help import ogler
 
 from keri.kering import Ilks, Kinds, ValidationError, Vrsn_1_0, AuthError
 from keri.core import Salter
 
-from keri.app import runController, habbing
+from keri.app import habbing
 from keri.cli.commands.witness import start as witness_start
 from keri.cli.commands import init as init_command
 from keri.cli.commands.delegate import request as delegate_request_command
@@ -19,6 +18,8 @@ from keri.cli.commands.multisig import continue_ as multisig_continue_command
 
 from keri.cli import commands
 from keri.cli.common import existingHab, existingHby
+
+from tests.crewing import runCommand, stubActor
 
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -33,60 +34,48 @@ def test_standalone_kli_commands(helpers, capsys):
     parser = multicommand.create_parser(commands)
     salt = Salter(raw=b'0123456789abcdef').qb64
     args = parser.parse_args(["init", "--name", "test-standalone-kli", "--nopasscode", "--salt", salt])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     with existingHby("test-standalone-kli") as hby:
         assert os.path.isdir(hby.db.path) is True
 
     args = parser.parse_args(["incept", "--name", "test-standalone-kli", "--alias", "non-trans", "--file",
                               os.path.join(TEST_DIR, "non-transferable-sample.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     # Create non-transferable identifier
     with existingHab(name="test-standalone-kli", alias="non-trans") as (hby, hab):
         assert hab.pre == 'BI81UmEUu6Vrii26PxQagwdkWJzJm3Q6PERtUw1c_y9K'
 
     args = parser.parse_args(["rotate", "--name", "test-standalone-kli", "--alias", "non-trans"])
-    assert args.handler is not None
-    doers = args.handler(args)
 
     # Attempt to rotate a non-transferable identifier
     with pytest.raises(ValueError):
-        runController(doers=doers)
+        runCommand(args)
 
     # Create transferable identifier
     args = parser.parse_args(["incept", "--name", "test-standalone-kli", "--alias", "trans", "--transferable", "--file",
                               os.path.join(TEST_DIR, "transferable-sample.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     xpre = 'EF0bnfg4smFm9Q_OKlKUYRRQctGhTBWUU3rXf7zuA9GU'  # 'EORLw1VyVyBqNCHMUTYctinMDCba9o6Ut-34YFpiLBFK'
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
 
     args = parser.parse_args(["rotate", "--name", "test-standalone-kli", "--alias", "trans"])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
         assert hab.kever.sn == 1
 
     args = parser.parse_args(["rotate", "--name", "test-standalone-kli", "--alias", "trans", "--data",
                               "@" + os.path.join(TEST_DIR, "anchor.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
         assert hab.kever.sn == 2
@@ -101,10 +90,8 @@ def test_standalone_kli_commands(helpers, capsys):
 
     args = parser.parse_args(["interact", "--name", "test-standalone-kli", "--alias", "trans", "--data",
                               "@" + os.path.join(TEST_DIR, "anchor.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
         assert hab.kever.sn == 3
@@ -119,10 +106,8 @@ def test_standalone_kli_commands(helpers, capsys):
 
     rotate_args = ["rotate", "--name", "test-standalone-kli", "--alias", "trans", "--next-count", "3", "--nsith", "2"]
     args = parser.parse_args(rotate_args)
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
@@ -131,10 +116,8 @@ def test_standalone_kli_commands(helpers, capsys):
         assert hab.kever.tholder.sith == "1"
 
     args = parser.parse_args(rotate_args)
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     with existingHab(name="test-standalone-kli", alias="trans") as (hby, hab):
         assert hab.pre == xpre
@@ -150,10 +133,8 @@ def test_standalone_kli_commands(helpers, capsys):
     # Establishment Only
     args = parser.parse_args(["incept", "--name", "test-standalone-kli", "--alias", "est-only", "--transferable", "--file",
                               os.path.join(TEST_DIR, "estonly-sample.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     epre = 'EMZ09JgN6Kr_rZH4Q7SovW-bxYXjiQX2XdSIQYpZnHsJ'
     with existingHab(name="test-standalone-kli", alias="est-only") as (hby, hab):
@@ -162,17 +143,13 @@ def test_standalone_kli_commands(helpers, capsys):
 
     args = parser.parse_args(["interact", "--name", "test-standalone-kli", "--alias", "est-only", "--data",
                               "@" + os.path.join(TEST_DIR, "anchor.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
     with pytest.raises(ValidationError):
-        runController(doers=doers)
+        runCommand(args)
 
     args = parser.parse_args(["rotate", "--name", "test-standalone-kli", "--alias", "est-only"])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
     with existingHab(name="test-standalone-kli", alias="est-only") as (hby, hab):
         assert hab.pre == epre
         assert hab.kever.sn == 1
@@ -180,9 +157,8 @@ def test_standalone_kli_commands(helpers, capsys):
 
     args = parser.parse_args(["rotate", "--name", "test-standalone-kli", "--alias", "est-only", "--data",
                               "@" + os.path.join(TEST_DIR, "anchor.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
-    runController(doers=doers)
+
+    runCommand(args)
     with existingHab(name="test-standalone-kli", alias="est-only") as (hby, hab):
         assert hab.pre == epre
         assert hab.kever.sn == 2
@@ -198,9 +174,8 @@ def test_standalone_kli_commands(helpers, capsys):
     # Clear output buffer so far
     capsys.readouterr()
     args = parser.parse_args(["sign", "--name", "test-standalone-kli", "--alias", "trans", "--text", "this is test data to sign"])
-    assert args.handler is not None
-    doers = args.handler(args)
-    runController(doers=doers)
+
+    runCommand(args)
 
     #"ErzV_sZ8iC-mKOFN7dknxnXSISU3hvlUZr7TMcJs7JsY"
 
@@ -220,17 +195,15 @@ def test_standalone_kli_commands(helpers, capsys):
                               "--signature",
                               'AAAVToiPrZ56VgZDMgYntaGZB2yNjDqWE5vT-sMfiQAsixf2IQV3DhSqLYICJawatox7c01gwttocAnzqEM6wgYI'
                               ])
-    assert args.handler is not None
-    doers = args.handler(args)
-    runController(doers=doers)
+
+    runCommand(args)
 
     capsigs = capsys.readouterr()
     assert capsigs.out == 'Signature 1 is valid.\n'
 
     args = parser.parse_args(["status", "--name", "test-standalone-kli", "--alias", "trans"])
-    assert args.handler is not None
-    doers = args.handler(args)
-    runController(doers=doers)
+
+    runCommand(args)
     capsigs = capsys.readouterr()
     assert capsigs.out == ('Alias: \ttrans\n'
                             'Identifier: EF0bnfg4smFm9Q_OKlKUYRRQctGhTBWUU3rXf7zuA9GU\n'
@@ -296,8 +269,7 @@ def test_standalone_kli_commands(helpers, capsys):
     """
     #args = parser.parse_args(["escrow", "list", "--name", "test-standalone-kli"])
     #assert args.handler is not None
-    #doers = args.handler(args)
-    #directing.runController(doers=doers)
+    #runCommand(args)
     #capesc = capsys.readouterr()
     #result = json.loads(capesc.out)
     #assert result["out-of-order-events"] == []
@@ -338,10 +310,8 @@ def test_incept_and_rotate_opts(helpers, capsys):
     parser = multicommand.create_parser(commands)
     salt = Salter(raw=b'0123456789abcdef').qb64
     args = parser.parse_args(["init", "--name", "test-opts", "--nopasscode", "--salt", salt])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     with existingHby("test-opts") as hby:
         assert os.path.isdir(hby.db.path) is True
@@ -355,19 +325,15 @@ def test_incept_and_rotate_opts(helpers, capsys):
     # Incept with command line arguments
     args = parser.parse_args(["incept", "--name", "test-opts", "--alias", "trans-args", "--transferable",
                               "--isith", "1", "--icount", "1", "--nsith", "1", "--ncount", "1", "--toad", "0"])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
     # Rotate with file
     args = parser.parse_args(["rotate", "--name", "test-opts", "--alias", "trans-args",
                               "--file",
                               os.path.join(TEST_DIR, "rotate-sample.json")])
-    assert args.handler is not None
-    doers = args.handler(args)
 
-    runController(doers=doers)
+    runCommand(args)
 
 
 def test_init_passes_explicit_version_to_habery_and_oobiery(monkeypatch):
@@ -400,6 +366,9 @@ def test_init_passes_explicit_version_to_habery_and_oobiery(monkeypatch):
             )
             self.mgr = SimpleNamespace(aeid=None)
 
+        def until(self, test, timeout=None):
+            return test()
+
         def close(self):
             captured["closed"] = True
 
@@ -407,14 +376,12 @@ def test_init_passes_explicit_version_to_habery_and_oobiery(monkeypatch):
         def __init__(self, *args, **kwargs):
             self.reger = SimpleNamespace(path="/tmp/fake-reg")
 
-    class FakeOobiery:
-        def __init__(self, hby, version=None):
-            captured["oobiery_version"] = version
-            self.doers = []
+    def initOobiery(hby, version=None, **kwa):
+        captured["oobiery_version"] = version
 
     monkeypatch.setattr(init_command, "Habery", FakeHabery)
     monkeypatch.setattr(init_command, "Regery", FakeRegery)
-    monkeypatch.setattr(init_command, "Oobiery", FakeOobiery)
+    monkeypatch.setattr(init_command, "Oobiery", stubActor("Oobiery", init=initOobiery))
 
     parser = multicommand.create_parser(commands)
     salt = Salter(raw=b"0123456789abcdef").qb64
@@ -426,7 +393,7 @@ def test_init_passes_explicit_version_to_habery_and_oobiery(monkeypatch):
         "--version", "1.0",
     ])
 
-    runController(doers=args.handler(args))
+    runCommand(args)
 
     assert captured["habery_version"] == Vrsn_1_0
     assert captured["oobiery_version"] == Vrsn_1_0
@@ -450,6 +417,8 @@ def test_delegate_request_passes_explicit_version_to_counselor_delegate_request_
     class FakeHabery:
         def __init__(self):
             self.hab = FakeGroupHab()
+            self.inited = self.free = True
+            self.temp = False
             self.db = SimpleNamespace(
                 gdee=SimpleNamespace(get=lambda keys: [(SimpleNamespace(sn=3), SimpleNamespace())]),
             )
@@ -459,31 +428,23 @@ def test_delegate_request_passes_explicit_version_to_counselor_delegate_request_
                 return self.hab
             return None
 
-    class FakeHaberyDoer:
-        def __init__(self, habery):
-            self.habery = habery
+        def until(self, test, timeout=None):
+            return test()
 
-    class FakeWitnessInquisitor:
-        def __init__(self, hby):
-            self.hby = hby
+        def close(self, clear=False):
+            captured["closed"] = True
 
-    class FakePoster:
-        def __init__(self, hby, version=None, kind=None):
-            captured["poster_version"] = version
-            captured["poster_kind"] = kind
-            self.version = version
-            self.cues = deque()
+    def initPoster(hby, version=None, kind=None):
+        captured["poster_version"] = version
+        captured["poster_kind"] = kind
 
-        def send(self, **kwa):
-            captured.setdefault("postman_sends", []).append(kwa)
-            said = getattr(kwa["serder"], "said", None)
-            if said is not None:
-                self.cues.append(dict(said=said))
+    def send(**kwa):
+        captured.setdefault("postman_sends", []).append(kwa)
+        return True  # delivered
 
-    class FakeCounselor:
-        def __init__(self, hby, version=None, kind=None):
-            captured["counselor_version"] = version
-            captured["counselor_kind"] = kind
+    def initCounselor(hby, version=None, kind=None):
+        captured["counselor_version"] = version
+        captured["counselor_kind"] = kind
 
     class FakeSerderKERI:
         def __init__(self, raw):
@@ -496,10 +457,9 @@ def test_delegate_request_passes_explicit_version_to_counselor_delegate_request_
         return SimpleNamespace(said="exn-said"), b"fake-atc"
 
     monkeypatch.setattr(delegate_request_command, "setupHby", lambda **kwa: FakeHabery())
-    monkeypatch.setattr(delegate_request_command, "HaberyDoer", FakeHaberyDoer)
-    monkeypatch.setattr(delegate_request_command, "WitnessInquisitor", FakeWitnessInquisitor)
-    monkeypatch.setattr(delegate_request_command, "Poster", FakePoster)
-    monkeypatch.setattr(delegate_request_command, "Counselor", FakeCounselor)
+    monkeypatch.setattr(delegate_request_command, "Poster",
+                        stubActor("Poster", init=initPoster, send=send))
+    monkeypatch.setattr(delegate_request_command, "Counselor", stubActor("Counselor", init=initCounselor))
     monkeypatch.setattr(delegate_request_command, "SerderKERI", FakeSerderKERI)
     monkeypatch.setattr(delegate_request_command, "delegateRequestExn", fake_delegate_request_exn)
     monkeypatch.setattr(delegate_request_command, "GroupHab", FakeGroupHab)
@@ -509,14 +469,7 @@ def test_delegate_request_passes_explicit_version_to_counselor_delegate_request_
         "--alias", "group",
         "--version", "1.0",
     ])
-    doer = delegate_request_command.request(args)[0]
-    doer.remove = lambda doers: None
-
-    dog = doer.requestDo(lambda: 0.0)
-    next(dog)
-    next(dog)
-    with pytest.raises(StopIteration):
-        next(dog)
+    runCommand(args)
 
     assert captured["poster_version"] == Vrsn_1_0
     assert captured["poster_kind"] == Kinds.json
@@ -539,6 +492,8 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
     class FakeHabery:
         def __init__(self):
             self.hab = FakeHab()
+            self.inited = self.free = True
+            self.temp = False
             self.db = SimpleNamespace(
                 gdee=SimpleNamespace(get=lambda keys: [(SimpleNamespace(numh="7", qb64="7"),
                                                        SimpleNamespace(qb64="dig"))]),
@@ -550,27 +505,29 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
                 return self.hab
             return None
 
-    class FakeCounselor:
-        def __init__(self, hby, version=None, kind=None):
-            captured["counselor_version"] = version
-            captured["counselor_kind"] = kind
+        def until(self, test, timeout=None):
+            return test()
 
-    class FakeWitnessInquisitor:
-        def __init__(self, hby):
-            self.hby = hby
+        def close(self, clear=False):
+            captured["closed"] = True
 
-        def query(self, **kwa):
-            captured["query"] = kwa
+    def initCounselor(hby, version=None, kind=None):
+        captured["counselor_version"] = version
+        captured["counselor_kind"] = kind
 
-    class FakeMailboxDirector:
-        def __init__(self, hby, topics, **kwa):
-            captured["mailbox_topics"] = topics
-            captured["mailbox_kwargs"] = kwa
+    def query(**kwa):
+        captured["query"] = kwa
+
+    def initMailboxDirector(hby, topics, **kwa):
+        captured["mailbox_topics"] = topics
+        captured["mailbox_kwargs"] = kwa
 
     monkeypatch.setattr(multisig_continue_command, "setupHby", lambda **kwa: FakeHabery())
-    monkeypatch.setattr(multisig_continue_command, "Counselor", FakeCounselor)
-    monkeypatch.setattr(multisig_continue_command, "WitnessInquisitor", FakeWitnessInquisitor)
-    monkeypatch.setattr(multisig_continue_command, "MailboxDirector", FakeMailboxDirector)
+    monkeypatch.setattr(multisig_continue_command, "Counselor", stubActor("Counselor", init=initCounselor))
+    monkeypatch.setattr(multisig_continue_command, "WitnessInquisitor",
+                        stubActor("WitnessInquisitor", query=query))
+    monkeypatch.setattr(multisig_continue_command, "MailboxDirector",
+                        stubActor("MailboxDirector", init=initMailboxDirector))
     monkeypatch.setattr(multisig_continue_command, "printIdentifier",
                         lambda hby, pre: captured.setdefault("printed", []).append(pre))
 
@@ -579,13 +536,7 @@ def test_multisig_continue_passes_explicit_version_to_counselor_mailbox_and_quer
         "--alias", "group",
         "--version", "1.0",
     ])
-    doer = multisig_continue_command.handler(args)[0]
-    doer.remove = lambda doers: None
-
-    dog = doer.recover(lambda: 0.0)
-    next(dog)
-    with pytest.raises(StopIteration):
-        next(dog)
+    runCommand(args)
 
     assert captured["counselor_version"] == Vrsn_1_0
     assert captured["counselor_kind"] == Kinds.json
@@ -618,7 +569,7 @@ def test_run_witness_closes_boot_keeper_before_reopen(monkeypatch):
 
     stopped = False
 
-    def fake_run(doers, expire=0.0):
+    def fake_run(*pa, **kwa):
         nonlocal stopped
         stopped = True
 
@@ -678,7 +629,7 @@ def test_launch_normalizes_loglevel_and_logdir(monkeypatch, tmp_path):
 
 def test_launch_logfile_extracts_dirname(monkeypatch, tmp_path):
     """The deprecated --logfile must contribute only its *directory* as the log
-    dir (hio derives the filename from --name), never the file path itself."""
+    dir (ogler derives the filename from --name), never the file path itself."""
     monkeypatch.setattr(ogler, "level", ogler.level)
     monkeypatch.setattr(ogler, "headDirPath", ogler.headDirPath)
     monkeypatch.setattr(witness_start, "runWitness", lambda **kw: None)

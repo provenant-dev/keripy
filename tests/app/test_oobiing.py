@@ -6,8 +6,6 @@ tests.app.test_multisig module
 
 import falcon
 from falcon import testing
-from hio.base import doing
-from hio.core import http
 
 from keri.kering import Vrsn_1_0, Vrsn_2_0, Roles, Schemes, Version, Kinds
 from keri.app import (Notifier, Oobiery, Authenticator,
@@ -26,6 +24,9 @@ from keri.recording import OobiRecord
 
 V2 = Vrsn_2_0
 
+
+
+from tests.crewing import crewing
 
 
 def test_oobi_share_v1(mockHelpingNowUTC):
@@ -153,8 +154,6 @@ def test_oobiery(unused_tcp_port_factory):
                                       kind=Kinds.json, gvrsn=Vrsn_1_0))
         hab.psr.parse(ims=msgs)
 
-        oobiery = Oobiery(hby=hby)
-
         # Insert some that will fail
         url = f'http://127.0.0.1:{oobiPort}/oobi/EADqo6tHmYTuQ3Lope4mZF_4hBoGJl93cBHRekr_iD_A/witness' \
               f'/BAyRFMideczFZoapylLIyCjSdhtqVb31wZkRKvPfNqkw?name=jim'
@@ -178,16 +177,11 @@ def test_oobiery(unused_tcp_port_factory):
         moobi = MOOBIEnd(hab=hab, url=curl)
         app.add_route(f"/.well-known/keri/oobi/{hab.pre}", moobi)
 
-        server = http.Server(port=oobiPort, app=app)
-        httpServerDoer = http.ServerDoer(server=server)
-
-        limit = 2.0
-        tock = 0.03125
-        doers = oobiery.doers + [httpServerDoer]
-        doist = doing.Doist(limit=limit, tock=tock)
-        doist.do(doers=doers)
-
-        assert doist.limit == limit
+        with crewing() as crew:
+            crew.http(app, oobiPort)
+            crew.start(Oobiery, hby=hby)
+            crew.wait(lambda: all(hby.db.roobi.get(keys=(url,)) for url in (curl, murl)),
+                      what="both OOBIs settled")
 
         obr = hby.db.roobi.get(keys=(curl,))
         assert obr is not None
@@ -195,8 +189,6 @@ def test_oobiery(unused_tcp_port_factory):
         obr = hby.db.roobi.get(keys=(murl,))
         assert obr is not None
         assert obr.state == Result.resolved
-
-        doist.exit()
 
     """Done Test"""
 
@@ -581,24 +573,21 @@ class MOOBIEnd:
 
 def test_authenticator(mockHelpingNowUTC):
     with openHby(name="oobi") as hby:
-        authn = Authenticator(hby=hby)
-
-        url = 'http://127.0.0.1:5644/.well-known/keri/oobi/EN9CoGmdCd8fNaYK3FrYUJhmJHL7aZ3OhFZzEutJ5xZZ?name=Root'
+        unknown = url = 'http://127.0.0.1:5644/.well-known/keri/oobi/EN9CoGmdCd8fNaYK3FrYUJhmJHL7aZ3OhFZzEutJ5xZZ?name=Root'
         obr = OobiRecord(date=helping.nowIso8601())
         hby.db.woobi.pin(keys=(url,), val=obr)
-        url = 'http://127.0.0.1:5644/oobi/EBRzmSCFmG2a5U2OqZF-yUobeSYkW-a3FsN82eZXMxY0'
+        invalid = url = 'http://127.0.0.1:5644/oobi/EBRzmSCFmG2a5U2OqZF-yUobeSYkW-a3FsN82eZXMxY0'
         obr = OobiRecord(date=helping.nowIso8601())
         hby.db.woobi.pin(keys=(url,), val=obr)
 
         app = falcon.App()  # falcon.App instances are callable WSGI apps
         loadOobiingEnds(app, hby=hby)
 
-        limit = 2.0
-        tock = 0.03125
-        doers = authn.doers
-        doist = doing.Doist(limit=limit, tock=tock)
-        doist.do(doers=doers)
+        with crewing() as crew:
+            authn = crew.start(Authenticator, hby=hby)
+            crew.wait(lambda: hby.db.woobi.get(keys=(invalid,)) is None,
+                      what="URL that is not well known is dropped")
+            assert crew.alive(authn)
 
-        assert doist.limit == limit
-
-        doist.exit()
+        # nothing is known of this AID yet, so its URL stays for a later pass
+        assert hby.db.woobi.get(keys=(unknown,)) is not None

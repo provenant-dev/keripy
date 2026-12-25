@@ -7,7 +7,8 @@ import logging
 from base64 import urlsafe_b64encode as encodeB64
 from datetime import timedelta
 
-from hio.help import decking, ogler
+from ..acting import owned
+from ..help import decking, ogler
 
 from ..kering import (Vrsn_1_0, Vrsn_2_0, Ilks, Colds, sniff,
                       Kinds, Version, versify,
@@ -48,7 +49,7 @@ class Exchanger:
         self.kevers = self.hby.db.kevers
         self.delta = delta
         self.routes = dict()
-        self.cues = cues if cues is not None else decking.Deck()  # subclass of deque
+        self.cues = cues if cues is not None else decking.Cues()  # subclass of deque
 
         for handler in handlers:
             if handler.resource in self.routes:
@@ -56,6 +57,12 @@ class Exchanger:
                                       "".format(handler.resource))
 
             self.routes[handler.resource] = handler
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.hby.db, "scribe", None)
+
 
     def addHandler(self, handler):
         if handler.resource in self.routes:
@@ -98,6 +105,7 @@ class Exchanger:
         logger.debug("Exchange message body=\n%s\n", serder.pretty())
         raise MissingSignatureError(msg)
 
+    @owned
     def processEvent(self, serder, tsgs=None, cigars=None, ptds=None, essrs=None, **kwa):
         """ Process one serder event with attached indexed signatures representing a Peer to Peer exchange message.
 
@@ -442,6 +450,7 @@ class Exchanger:
 
         return True
 
+    @owned
     def processEscrow(self):
         """ Process all escrows for `exn` messages"""
         self.processEscrowPartialSigned()
@@ -489,6 +498,7 @@ class Exchanger:
             )
         return escrow.put(keys=keys, val=serder)
 
+    @owned
     def escrowPSEvent(self, serder, tsgs, pathed, cigars=None,
                       sourceSeals=None, nests=None):
         """ Escrow event that does not have enough signatures.
@@ -515,6 +525,7 @@ class Exchanger:
             nests=nests,
         )
 
+    @owned
     def escrowMSEvent(self, serder, schema, tsgs, pathed, cigars=None,
                       sourceSeals=None, nests=None):
         """Escrow an exchange until its declared ACDC schema is available."""
@@ -547,6 +558,7 @@ class Exchanger:
 
         return stored
 
+    @owned
     def processEscrowPartialSigned(self, *, said=None):
         """Process all partially signed escrow entries or one selected SAID."""
         self._replayEscrowType(
@@ -557,6 +569,7 @@ class Exchanger:
             said=said,
         )
 
+    @owned
     def processEscrowMissingSchema(self):
         """Process exchanges waiting for an ACDC schema."""
         self._replayEscrowType(
@@ -720,6 +733,7 @@ class Exchanger:
                             label, serder.said)
                 logger.debug("Event=\n%s\n", serder.pretty())
 
+    @owned
     def logEvent(self, serder, pathed=None, tsgs=None, cigars=None, essrs=None,
                  sourceSeals=None, nests=None, endorsers=None):
         dig = serder.said

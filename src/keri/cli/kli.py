@@ -7,7 +7,6 @@ import multicommand
 
 from .. import help
 
-from ..app import directing
 from ..cli import commands
 
 
@@ -23,8 +22,10 @@ def main():
         return
 
     try:
-        doers = args.handler(args)
-        directing.runController(doers=doers, expire=0.0)
+        args.handler(args)
+
+    except KeyboardInterrupt:
+        pass
 
     except Exception as ex:
         import os

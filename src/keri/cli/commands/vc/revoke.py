@@ -5,19 +5,17 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-
-from ...common import Parsery, setupHby
+from ...common import Parsery, setupHby, closing, contactPrefix, delivered, flush
 
 from ....kering import ValidationError, Ilks, Vrsn_1_0
-from ....app import (MailboxDirector, HaberyDoer, Counselor,
-                     Multiplexor, Poster, Organizer, Notifier,
-                     GroupHab, multisigRevokeExn)
+from ....app import (MailboxDirector, Counselor, Multiplexor, Poster, Notifier, GroupHab,
+                     multisigRevokeExn)
 from ....app.grouping import loadHandlers
 
 from ....core import SealEvent, Seqner, SerderKERI
 from ....peer import Exchanger
 from ....vdr import Regery, Registrar, Verifier
+from ....vdr.credentialing import registered
 
 
 parser = argparse.ArgumentParser(description='Revoke a verifiable credential',
@@ -33,151 +31,108 @@ parser.add_argument("--time", help="timestamp for the revocation", required=Fals
 
 
 def revokeCredential(args):
-    name = args.name
-
-    revokeDoer = RevokeDoer(name=name, alias=args.alias, said=args.said, base=args.base, bran=args.bran,
-                            registryName=args.registry_name, timestamp=args.time, send=args.send)
-
-    doers = [revokeDoer]
-    return doers
+    """ Command line handler for revoking a credential """
+    revoke(name=args.name, alias=args.alias, said=args.said, base=args.base, bran=args.bran,
+           registryName=args.registry_name, timestamp=args.time, send=args.send)
 
 
-class RevokeDoer(doing.DoDoer):
+def revoke(name, alias, said, base, bran, registryName, send, timestamp):
+    """ Revoke a credential, wait until that is complete and tell the issuee
 
-    def __init__(self, name, alias, said, base, bran, registryName, send, timestamp, **kwa):
-        self.said = said
-        self.send = send
-        self.timestamp = timestamp
-        self.registryName = registryName
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.org = Organizer(hby=self.hby)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.counselor = Counselor(hby=self.hby)
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
-        self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.postman = Poster(hby=self.hby)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier that issued the credential
+        said (str): qb64 SAID of the credential
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        registryName (str): local name of the registry of the credential
+        send (list|None): contact aliases or qb64 identifier prefixes to tell too
+        timestamp (str|None): ISO 8601 datetime of the revocation. None means now
+    """
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
+        issuer = hby.habByName(alias)
+        counselor = Counselor.start(hby=hby).proxy()
+        registrar = Registrar.start(hby=hby, rgy=rgy, counselor=counselor).proxy()
+        verifier = Verifier(hby=hby, reger=rgy.reger)
+        postman = Poster.start(hby=hby).proxy()
+
+        mux = Multiplexor(hby, notifier=Notifier(hby))
+        exc = Exchanger(hby=hby, handlers=[])
         loadHandlers(exc, mux)
+        MailboxDirector.start(hby=hby, topics=["/receipt", "/multisig", "/credential"],
+                              verifier=verifier, exc=exc)
 
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/credential"],
-                              verifier=self.verifier, exc=exc)
-
-        doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.postman]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.revokeDo)])
-        super(RevokeDoer, self).__init__(doers=doers, **kwa)
-
-    def revokeDo(self, tymth, tock=0.0, **kwa):
-        """  Revoke Credential doer method
-
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                 Tymist instance. Calling tymth() returns associated Tymist .tyme.
-             tock (float): injected initial tock value
-
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        registry = self.rgy.registryByName(self.registryName)
+        registry = rgy.registryByName(registryName)
         if registry is None:
-            print(f"invalid registry name {self.registryName}")
+            print(f"invalid registry name {registryName}")
             return
 
-        try:
-            creder = self.verifier.reger.creds.get(keys=(self.said,))
-            if creder is None:
-                print(f"invalid credential SAID {self.said}")
-                return
+        creder = verifier.reger.creds.get(keys=(said,))
+        if creder is None:
+            print(f"invalid credential SAID {said}")
+            return
 
-            kwargs = dict()
-            if self.timestamp is not None:
-                kwargs['dt'] = self.timestamp
+        kwargs = dict()
+        if timestamp is not None:
+            kwargs['dt'] = timestamp
 
-            registry = self.rgy.regs[registry.regk]
-            hab = registry.hab
+        hab = registry.hab
+        state = registry.tever.vcState(vci=creder.said)
+        if state is None or state.et not in (Ilks.iss, Ilks.rev):
+            raise ValidationError(f"credential {creder.said} not is correct state for revocation")
 
-            state = registry.tever.vcState(vci=creder.said)
-            if state is None or state.et not in (Ilks.iss, Ilks.rev):
-                raise ValidationError(f"credential {creder.said} not is correct state for revocation")
+        rserder = registry.revoke(said=creder.said, **kwargs)
 
-            rserder = registry.revoke(said=creder.said, **kwargs)
+        rseal = SealEvent(rserder.ked["i"], Seqner(snh=rserder.ked["s"]).snh, rserder.said)
+        rseal = dict(i=rseal.i, s=rseal.s, d=rseal.d)
 
-            vcid = rserder.ked["i"]
-            rseq = Seqner(snh=rserder.ked["s"])
-            rseal = SealEvent(vcid, rseq.snh, rserder.said)
-            rseal = dict(i=rseal.i, s=rseal.s, d=rseal.d)
+        if registry.estOnly:
+            anc = hab.rotate(data=[rseal], framed=True)
+        else:
+            anc = hab.interact(data=[rseal], framed=True)
 
-            if registry.estOnly:
-                anc = hab.rotate(data=[rseal], framed=True)
-            else:
-                anc = hab.interact(data=[rseal], framed=True)
+        aserder = SerderKERI(raw=bytes(anc))
+        registrar.revoke(creder, rserder, aserder).get()
 
-            aserder = SerderKERI(raw=bytes(anc))
-            self.registrar.revoke(creder, rserder, aserder)
+        sendings = []
+        if isinstance(issuer, GroupHab):
+            smids = issuer.db.signingMembers(pre=issuer.pre)
+            smids.remove(issuer.mhab.pre)
 
-            if isinstance(self.hab, GroupHab):
-                smids = self.hab.db.signingMembers(pre=self.hab.pre)
-                smids.remove(self.hab.mhab.pre)
+            for recp in smids:  # this goes to other participants only as a signaling mechanism
+                exn, atc = multisigRevokeExn(ghab=issuer, said=creder.said, rev=rserder.raw,
+                                             anc=anc, version=Vrsn_1_0)
+                sendings.append(postman.send(src=issuer.mhab.pre,
+                                             dest=recp,
+                                             topic="multisig",
+                                             serder=exn,
+                                             attachment=atc))
 
-                for recp in smids:  # this goes to other participants only as a signaling mechanism
-                    exn, atc = multisigRevokeExn(ghab=self.hab, said=creder.said, rev=rserder.raw, anc=anc,
-                                                 version=Vrsn_1_0)
-                    self.postman.send(src=self.hab.mhab.pre,
-                                      dest=recp,
-                                      topic="multisig",
-                                      serder=exn,
-                                      attachment=atc)
+        hby.until(lambda: registered(rgy, creder.said, sn=1))
 
-            while not self.registrar.complete(creder.said, sn=1):
-                yield self.tock
+        recps = [creder.iseaid] if creder.iseaid is not None else []
+        if send is not None:
+            recps.extend(send)
 
-            # Resolve the issuee via .iseaid so an aggregate ('acg') credential is notified of
-            # its own revocation too: its .attrib is None and the issuee lives at
-            # .sad["A"][1]["i"]. An untargeted credential still yields no recipient. (#1529)
-            recps = [creder.iseaid] if creder.iseaid is not None else []
-            if self.send is not None:
-                recps.extend(self.send)
+        senderHab = issuer.mhab if isinstance(issuer, GroupHab) else issuer
 
-            senderHab = self.hab.mhab if isinstance(self.hab, GroupHab) else self.hab
-
-            if len(recps) > 0:
-                msgs = []
-                for msg in self.hby.db.clonePreIter(pre=creder.israid):
+        if len(recps) > 0:
+            msgs = []
+            for cloner in (hby.db.clonePreIter(pre=creder.israid),
+                           rgy.reger.clonePreIter(pre=creder.said)):
+                for msg in cloner:
                     serder = SerderKERI(raw=msg)
-                    atc = msg[serder.size:]
-                    msgs.append((serder, atc))
-                for msg in self.rgy.reger.clonePreIter(pre=creder.said):
-                    serder = SerderKERI(raw=msg)
-                    atc = msg[serder.size:]
-                    msgs.append((serder, atc))
+                    msgs.append((serder, msg[serder.size:]))
 
-                sent = 0
-                for send in recps:
-                    if send in self.hby.kevers:
-                        recp = send
-                    else:
-                        recp = self.org.findExact("alias", send)
-                        if len(recp) == 0:
-                            raise ValueError(f"no contact found with alias {send!r}")
-                        if len(recp) > 1:
-                            raise ValueError(f"multiple contacts match alias {send!r}, use prefix instead")
-                        recp = recp[0]['id']
-                    for (serder, atc) in msgs:
-                        self.postman.send(src=senderHab.pre, dest=recp, topic="credential", serder=serder,
-                                          attachment=atc)
-                        sent += 1
+            tellings = []
+            for contact in recps:
+                recp = contactPrefix(hby, contact)
+                for (serder, atc) in msgs:
+                    tellings.append(postman.send(src=senderHab.pre, dest=recp,
+                                                 topic="credential", serder=serder,
+                                                 attachment=atc))
+            delivered(*tellings)
 
-                while not len(self.postman.cues) == sent:
-                    yield self.tock
-
-        except ValidationError as ex:
-            raise ex
-
-        self.remove(self.toRemove)
+        flush(*sendings)

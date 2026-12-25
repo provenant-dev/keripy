@@ -7,13 +7,11 @@ keri.kli.commands module
 import argparse
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, setupHby, closing
 
 from ....app import serialize
-from ....core import SerderKERI
 from ....vdr import Regery
 from ....vdr.eventing import edgesOf
 
@@ -36,127 +34,75 @@ parser.add_argument("--files", help="export artifacts to individual files keyed 
 
 
 def export_credentials(args):
-    """ Command line list credential registries handler
+    """ Command line handler for exporting credentials with what they depend on """
+    hby = setupHby(name=args.name, base=args.base, bran=args.bran)
+    rgy = Regery(hby=hby, name=args.name, base=args.base)
+    with closing(hby, rgy):
+        exporter = Exporter(rgy=rgy,
+                            tels=args.full or args.tels,
+                            kels=args.full or args.kels,
+                            chains=args.full or args.chains,
+                            files=args.files)
 
-    """
-    tels = args.tels
-    kels = args.kels
-    chains = args.chains if args.chains is not None else {}
-
-    if args.full:
-        tels = kels = chains = True
-
-    ed = ExportDoer(name=args.name,
-                    alias=args.alias,
-                    base=args.base,
-                    bran=args.bran,
-                    said=args.said,
-                    tels=tels,
-                    kels=kels,
-                    chains=chains,
-                    files=args.files)
-    return [ed]
+        if args.said is None:
+            for (said,), _ in rgy.reger.creds.getTopItemIter():
+                exporter.outputCred(said=said)
+        else:
+            exporter.outputCred(said=args.said)
 
 
-class ExportDoer(doing.DoDoer):
+class Exporter:
+    """ Writes credentials to stdout or to files """
 
-    def __init__(self, name, alias, base, bran, said, tels, kels, chains, files):
-        self.said = said
+    def __init__(self, rgy, tels, kels, chains, files):
+        """
+        Parameters:
+            rgy (Regery): with the credentials
+            tels (bool): True means export the TELs of each credential too
+            kels (bool): True means export the KEL of each issuer too
+            chains (bool): True means export chained credentials too
+            files (bool): True means write to files in the current directory
+        """
+        self.rgy = rgy
         self.tels = tels
         self.kels = kels
         self.chains = chains
         self.files = files
 
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-
-        doers = [doing.doify(self.exportDo)]
-
-        super(ExportDoer, self).__init__(doers=doers)
-
-    def exportDo(self, tymth, tock=0.0, **kwa):
-        """ Export credential from store and any related material
+    def outputCred(self, said):
+        """ Write credential and all it depends on
 
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.said is None:
-            for (said,), _ in self.rgy.reger.creds.getTopItemIter():
-                self.outputCred(said=said)
-
-        else:
-            self.outputCred(said=self.said)
-
-    def outputCred(self, said):
+            said (str): qb64 SAID of the credential"""
         creder, *_ = self.rgy.reger.cloneCred(said=said)
 
         if self.kels:
-            issr = creder.israid
-            self.outputKEL(issr)
+            self.output(f"{creder.israid}-kel.cesr",
+                        self.rgy.hby.db.clonePreIter(pre=creder.israid))
 
-        if self.tels:
-            if creder.regid is not None:
-                self.outputTEL(creder.regid)
-                self.outputTEL(creder.said)
+        if self.tels and creder.regid is not None:
+            for regk in (creder.regid, creder.said):
+                self.output(f"{regk}-tel.cesr", self.rgy.reger.clonePreIter(pre=regk))
 
         if self.chains:
             chains = creder.edge if creder.edge is not None else {}
-            saids = [edge['n'] for _, edge in edgesOf(chains)]
-
-            for said in saids:
-                self.outputCred(said)
+            for _, edge in edgesOf(chains):
+                self.outputCred(edge['n'])
 
         (prefixer, number, diger) = self.rgy.reger.cancs.get(keys=(creder.said,))
+        self.output(f"{creder.said}-acdc.cesr", [serialize(creder, prefixer, number, diger)])
+        sys.stdout.flush()
+
+    def output(self, path, msgs):
+        """ Write messages
+
+        Parameters:
+            path (str): of the file, when exporting to files
+            msgs (Iterable): bytes of each message"""
         if self.files:
-            f = open(f"{creder.diger}-acdc.cesr", 'w')
-            f.write(serialize(creder, prefixer, number, diger))
-            f.close()
+            with open(path, "w") as f:
+                for msg in msgs:
+                    f.write(msg.decode("utf-8"))
         else:
-            sys.stdout.write(serialize(creder, prefixer, number, diger).decode("utf-8"))
-            sys.stdout.flush()
-
-    def outputTEL(self, regk):
-        f = None
-        if self.files:
-            f = open(f"{regk}-tel.cesr", "w")
-
-        for msg in self.rgy.reger.clonePreIter(pre=regk):
-            if f is not None:
-                f.write(msg.decode("utf-8"))
-            else:
-                serder = SerderKERI(raw=msg)
-                atc = msg[serder.size:]
-                sys.stdout.write(serder.raw.decode("utf-8"))
-                sys.stdout.write(atc.decode("utf-8"))
-
-        if f is not None:
-            f.close()
-
-    def outputKEL(self, pre):
-        f = None
-        if self.files:
-            f = open(f"{pre}-kel.cesr", "w")
-
-        for msg in self.hby.db.clonePreIter(pre=pre):
-            if f is not None:
-                f.write(msg.decode("utf-8"))
-            else:
-                serder = SerderKERI(raw=msg)
-                atc = msg[serder.size:]
-                sys.stdout.write(serder.raw.decode("utf-8"))
-                sys.stdout.write(atc.decode("utf-8"))
-
-        if f is not None:
-            f.close()
+            for msg in msgs:
+                sys.stdout.write(msg.decode("utf-8"))

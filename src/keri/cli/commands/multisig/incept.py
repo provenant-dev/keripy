@@ -11,16 +11,15 @@ from json import JSONDecodeError
 from ordered_set import OrderedSet as oset
 
 import sys
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ....kering import ConfigurationError, Kinds, Version, Versionage, Vrsn_1_0
-from ....app import (Notifier, MailboxDirector, Multiplexor,
-                     Counselor, HaberyDoer, Poster,
+from ....app import (Notifier, MailboxDirector, Multiplexor, Counselor, Poster,
                      multisigInceptExn)
 from ....app.grouping import loadHandlers
-from ...common import Parsery, setupHby, printIdentifier, parseVersion
-from ....core import Prefixer, Number, Diger, Parser
+from ...common import (Parsery, setupHby, printIdentifier, parseVersion, closing, delivered,
+                       flush, propose)
+from ....core import Prefixer, Number, Diger
 from ....peer import Exchanger
 
 logger = ogler.getLogger()
@@ -48,19 +47,11 @@ def normalizeOptions(opts):
 
 
 def inceptMultisig(args):
-    """
-    Reads the config file into a MultiSigInceptOptions dataclass and creates and signs the inception
-    event for the group identifier.  If signatures are provided in the options file, the event is submitted
-    to its witnesses and receipts are collected.
+    """ Command line handler for proposing the inception of a group identifier
 
     Parameters:
-        args: Parsed arguments from the command line
-
+        args (Namespace): parsed arguments from command line
     """
-
-    # help.ogler.level = logging.INFO
-    # help.ogler.reopen(name=args.name, temp=True, clear=True)
-
     try:
         with open(args.file) as f:
             opts = normalizeOptions(json.load(f))
@@ -74,97 +65,56 @@ def inceptMultisig(args):
     if args.version is not None:
         opts["version"] = args.version
 
-    name = args.name
-    alias = args.alias
-    base = args.base
-    bran = args.bran
-    group = args.group
-
-    icpDoer = GroupMultisigIncept(name=name, base=base, alias=alias, bran=bran, group=group, wait=args.wait, **opts)
-
-    doers = [icpDoer]
-    return doers
+    inceptGroup(name=args.name, base=args.base, alias=args.alias, bran=args.bran,
+                group=args.group, wait=args.wait, **opts)
 
 
-class GroupMultisigIncept(doing.DoDoer):
+def inceptGroup(name, base, alias, bran, group, wait, aids, rmids=None, version=None, **inits):
+    """ Create a group identifier and wait until the other members have signed too
 
-    def __init__(self, name, base, alias, bran, group, wait, version=None, **kwa):
-        self.name = name
-        self.version = version
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the local member of the group
+        bran (str): passcode of the keystore
+        group (str): alias for the group identifier
+        wait (int): not used
+        aids (list): qb64 identifier prefixes of the signing members
+        rmids (list|None): qb64 identifier prefixes of the rotation members. None means
+            the signing members
+        version (Versionage|None): protocol version of messages
+        inits: other arguments of Habery.makeGroupHab
+    """
+    kind = inits.get("kind", Kinds.json)
+    if version is not None:
+        inits["version"] = version
 
-        self.alias = alias
-        self.inits = dict(kwa)
-        if self.version is not None:
-            self.inits["version"] = self.version
-        self.group = group
-        self.wait = wait
-        init_kind = self.inits.get("kind", Kinds.json)
+    topics = ['/receipt', '/multisig', '/replay']
+    if "delpre" in inits:
+        topics.append('/delegate')
 
-        topics = ['/receipt', '/multisig', '/replay']
-        if "delpre" in self.inits:
-            topics.append('/delegate')
-
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        mux = Multiplexor(hby, notifier=Notifier(hby))
+        exc = Exchanger(hby=hby, handlers=[])
         loadHandlers(exc, mux)
-        self.mux = mux
-        if self.version is not None:
-            self.mbx = MailboxDirector(hby=self.hby, topics=topics, exc=exc,
-                                       version=self.version, gvrsn=self.version,
-                                       kind=init_kind)
-        else:
-            self.mbx = MailboxDirector(hby=self.hby, topics=topics, exc=exc)
-        self.counselor = Counselor(hby=self.hby,
-                                   version=self.version,
-                                   kind=init_kind)
-        self.postman = Poster(hby=self.hby, version=self.version,
-                              kind=init_kind)
 
-        doers = [self.hbyDoer, self.mbx, self.counselor, self.postman]
-        self.toRemove = list(doers)
+        kwa = dict(version=version, gvrsn=version, kind=kind) if version is not None else {}
+        counselor = Counselor.start(hby=hby, version=version, kind=kind).proxy()
+        postman = Poster.start(hby=hby, version=version, kind=kind).proxy()
 
-        doers.extend([doing.doify(self.inceptDo)])
-
-        super(GroupMultisigIncept, self).__init__(doers=doers)
-
-    def inceptDo(self, tymth, tock=0.0, **kwa):
-        """ Create or participate in an inception event for a distributed multisig identifier
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.habByName(name=self.alias)
+        hab = hby.habByName(name=alias)
         if hab is None:
-            raise ConfigurationError(f"invalid alias {self.alias} "
-                                     f"specified for database {self.name}")
+            raise ConfigurationError(f"invalid alias {alias} "
+                                     f"specified for database {name}")
 
-        ghab = self.hby.habByName(name=self.group)
+        sendings = []
+        ghab = hby.habByName(name=group)
         if ghab is None:
-            smids = self.inits["aids"]  # not a pass through in makeGroupHab
-            if "rmids" in self.inits:
-                rmids = self.inits["rmids"]
-                del self.inits['rmids']
-            else:
-                rmids = None
+            ghab = hby.makeGroupHab(group=group, mhab=hab, smids=aids, rmids=rmids, **inits)
 
-            del self.inits["aids"]
-
-            ghab = self.hby.makeGroupHab(group=self.group, mhab=hab, smids=smids,
-                                         rmids=rmids, **self.inits)
-
+            # Match attachment genus to the event body so v1 group members can parse
             icp = ghab.msgOwnInception(allowPartiallySigned=True,
-                                       gvrsn=self.version if self.version is not None else Version)
+                                       gvrsn=version if version is not None else Version)
 
             # Create a notification EXN message to send to the other agents
             exn, ims = multisigInceptExn(ghab.mhab,
@@ -172,46 +122,39 @@ class GroupMultisigIncept(doing.DoDoer):
                                          rmids=ghab.rmids,
                                          icp=icp,
                                          version=Vrsn_1_0,
-                                         kind=self.inits.get("kind", Kinds.json))
-            local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + ims),
-                                                    framed=True,
-                                                    processive=False)[0]
-            self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                  tsgs=local.tsgs, cigars=local.cigars,
-                                  essrs=local.essrs)
-            self.mux.add(local.serder)
-            others = list(oset(smids + (rmids or [])))
+                                         kind=kind)
 
+            propose(mux, exn, ims)
+            # only now, so that proposals of the others for the same event count as approved
+            MailboxDirector.start(hby=hby, topics=topics, exc=exc, **kwa)
+
+            others = list(oset(aids + (rmids or [])))
             others.remove(ghab.mhab.pre)
 
             for recpt in others:  # this goes to other participants only as a signaling mechanism
-                self.postman.send(src=ghab.mhab.pre,
-                                  dest=recpt,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=ims)
+                sendings.append(postman.send(src=ghab.mhab.pre,
+                                             dest=recpt,
+                                             topic="multisig",
+                                             serder=exn,
+                                             attachment=ims))
 
             logger.info(f"Group identifier inception initialized for {ghab.pre}")
             prefixer = Prefixer(qb64=ghab.pre)
             number = Number(sn=0)
             diger = Diger(qb64=prefixer.qb64)
-            self.counselor.start(prefixer=prefixer, number=number, diger=diger,
-                                 ghab=ghab)
+            counselor.counsel(prefixer=prefixer, number=number, diger=diger, ghab=ghab).get()
 
-        else:
+        else:  # already proposed, so only wait
+            MailboxDirector.start(hby=hby, topics=topics, exc=exc, **kwa)
             prefixer = Prefixer(qb64=ghab.pre)
             number = Number(sn=0)
 
-        while True:
-            saider = self.hby.db.cgms.get(keys=(prefixer.qb64, number.qb64))
-            if saider is not None:
-                break
-
-            yield self.tock
+        hby.until(lambda: hby.db.cgms.get(keys=(prefixer.qb64, number.qb64)))
 
         if ghab.kever.delpre:
-            yield from self.postman.sendEventToDelegator(hab=ghab, sender=ghab.mhab, fn=ghab.kever.sn)
+            delivered(postman.sendEventToDelegator(hab=ghab, sender=ghab.mhab,
+                                                   fn=ghab.kever.sn))
+        flush(*sendings)
 
         print()
-        printIdentifier(self.hby, ghab.pre)
-        self.remove(self.toRemove)
+        printIdentifier(hby, ghab.pre)

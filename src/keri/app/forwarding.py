@@ -6,11 +6,12 @@ keri.app.forwarding module
 module for enveloping and forwarding KERI message
 """
 import random
+from http.client import HTTPException
 import pysodium
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import decking, ogler
+from ..acting import Actor
+from ..help import Deck, ogler
 
 from ..kering import (Roles, Vrsn_1_0, Version, Kinds,
                       ConfigurationError, ValidationError)
@@ -26,9 +27,9 @@ from ..spac import PayloadTyper, PayloadTypes
 logger = ogler.getLogger()
 
 
-class Poster(doing.DoDoer):
+class Poster(Actor):
     """
-    DoDoer that wraps any KERI event (KEL, TEL, Peer to Peer) in a /fwd `exn` envelope and
+    Actor that wraps any KERI event (KEL, TEL, Peer to Peer) in a /fwd `exn` envelope and
     delivers them to one of the target receiver's witnesses for store and forward
     to the intended receiver
 
@@ -37,168 +38,94 @@ class Poster(doing.DoDoer):
 
     """
 
-    def __init__(self, hby, mbx=None, evts=None, cues=None, version=None, kind=None, **kwa):
+    def __init__(self, hby, mbx=None, version=None, kind=None):
+        """
+        Parameters:
+            hby (Habery): database environment
+            mbx (Mailboxer|None): for recipients whose mailbox is local
+            version (Versionage|None): protocol version of the envelope
+            kind (str|None): serialization kind of the envelope"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.mbx = mbx
-        self.evts = evts if evts is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
         self.version = version if version is not None else getattr(hby, "version", Version)
         self.kind = kind if kind is not None else Kinds.json
 
-        doers = [doing.doify(self.deliverDo)]
-        super(Poster, self).__init__(doers=doers, **kwa)
-
-    def deliverDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns:
-            doifiable Doist compatible generator method that processes
-                   a queue of messages and envelopes them in a `fwd` message
-                   and sends them to one of the witnesses of the receiver for
-                   store and forward.
-
-        Usage:
-            add result of doify on this method to doers list
-        """
-
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.evts:
-                evt = self.evts.popleft()
-                src = evt["src"]
-                recp = evt["dest"]
-                tpc = evt["topic"]
-                srdr = evt["serder"]
-                atc = evt["attachment"] if "attachment" in evt else None
-                gvrsn = evt.get("gvrsn")
-
-                # Get the hab of the sender
-                if "hab" in evt:
-                    hab = evt["hab"]
-                else:
-                    hab = self.hby.habs[src]
-
-                ends = hab.endsFor(recp)
-                try:
-                    # If there is a controller, agent or mailbox in ends, send to all
-                    if {Roles.controller, Roles.agent, Roles.mailbox} & set(ends):
-                        for role in (Roles.controller, Roles.agent, Roles.mailbox):
-                            if role in ends:
-                                if role == Roles.mailbox:
-                                    yield from self.forward(hab,
-                                                            ends[role],
-                                                            recp=recp,
-                                                            serder=srdr,
-                                                            atc=atc,
-                                                            topic=tpc,
-                                                            gvrsn=gvrsn)
-                                else:
-                                    yield from self.sendDirect(hab, ends[role], serder=srdr, atc=atc)
-
-                    # otherwise send to one witness
-                    elif Roles.witness in ends:
-                        yield from self.forwardToWitness(hab,
-                                                         ends[Roles.witness],
-                                                         recp=recp,
-                                                         serder=srdr,
-                                                         atc=atc,
-                                                         topic=tpc,
-                                                         gvrsn=gvrsn)
-                    else:
-                        logger.info(f"No end roles for {recp} to send evt={srdr.said}")
-                        continue
-                except ConfigurationError as e:
-                    logger.error(f"Error sending to {recp} with ends={ends}.  Err={e}")
-                    continue
-                # Get the kever of the receiver and choose a witness
-
-                self.cues.append(dict(dest=recp, topic=tpc, said=srdr.said))
-
-                yield self.tock
-
-            yield self.tock
-
     def send(self, dest, topic, serder, src=None, hab=None, attachment=None, *, gvrsn=None):
-        """
-        Utility function to queue a msg on the Poster's buffer for
-        enveloping and forwarding to a witness
+        """ Send message to dest by way of its end roles
 
         Parameters:
-            src (str): qb64 identifier prefix of sender
-            hab (Hab): Sender identifier habitat
-            dest (str): identifier prefix qb64 of the intended receiver
-            topic (str): topic of message
-            serder (Serder): KERI event message to envelope and forward
-            attachment (bytes): attachment bytes
-            gvrsn (Versionage | None): input attachment genus version when forwarding.
-                Defaults to this poster's version. The outgoing envelope keeps
-                this poster's version even when the input uses another version.
-
-        """
-        src = src if src is not None else hab.pre
-
-        evt = dict(src=src, dest=dest, topic=topic, serder=serder)
-        if attachment is not None:
-            evt["attachment"] = attachment
-        if gvrsn is not None:
-            evt["gvrsn"] = gvrsn
-        if hab is not None:
-            evt["hab"] = hab
-
-        self.evts.append(evt)
-
-    def sent(self, said):
-        """ Check if message with given SAID was sent
-
-        Parameters:
-            said (str): qb64 SAID of message to check for
+            dest (str): identifier prefix qb64 of the intended recipient
+            topic (str): topic of the message in the mailbox of dest
+            serder (Serder): KERI event message envelope and forward
+            src (str|None): qb64 of local sender. None means hab.pre
+            hab (Hab|None): sender. None means that of src
+            attachment (bytes|None): attachment bytes
+            gvrsn (Versionage|None): genus version of the attachment
 
         Returns:
-            bool: True if the message SAID has been sent
-        """
+            bool: True means delivered. False means dest has no usable end roles or
+                the one chosen failed"""
+        if hab is None:
+            hab = self.hby.habs[src]
 
-        for cue in self.cues:
-            if cue["said"] == said:
-                return True
+        ends = hab.endsFor(dest)
+        try:
+            # If there is a controller, agent or mailbox in ends, send to all
+            if {Roles.controller, Roles.agent, Roles.mailbox} & set(ends):
+                for role in (Roles.controller, Roles.agent, Roles.mailbox):
+                    if role in ends:
+                        if role == Roles.mailbox:
+                            self.forward(hab, ends[role], recp=dest, serder=serder,
+                                         atc=attachment, topic=topic, gvrsn=gvrsn)
+                        else:
+                            self.sendDirect(hab, ends[role], serder=serder, atc=attachment)
 
-        return False
+            # otherwise send to one witness
+            elif Roles.witness in ends:
+                self.forwardToWitness(hab, ends[Roles.witness], recp=dest, serder=serder,
+                                      atc=attachment, topic=topic, gvrsn=gvrsn)
+            else:
+                logger.info(f"No end roles for {dest} to send evt={serder.said}")
+                return False
+        except (ConfigurationError, HTTPException, OSError) as e:
+            # log as error a non-critical configuration error for the recipient
+            logger.error(f"Error sending to {dest} with ends={ends}.  Err={e}")
+            return False
+        return True
 
     def sendEventToDelegator(self, sender, hab, fn=0):
-        """ Returns generator for sending event and waiting until send is complete """
-        # Send KEL event for processing
+        """ Sends event of hab at fn to its delegator
+
+        Parameters:
+            sender (Hab): used to sign the envelope
+            hab (Hab): delegatee whose event is sent
+            fn (int): first seen number of the event
+
+        Returns:
+            bool: True means delivered"""
         icp = self.hby.db.cloneEvtMsg(pre=hab.pre, fn=fn, dig=hab.kever.serder.saidb,
                                       version=hab.kever.serder.pvrsn)
         ser = SerderKERI(raw=icp)
         del icp[:ser.size]
-
-        self.send(src=sender.pre, dest=hab.kever.delpre, topic="delegate", serder=ser, attachment=icp)
-        while True:
-            if self.cues:
-                cue = self.cues.popleft()
-                if cue["said"] == ser.said:
-                    break
-                else:
-                    self.cues.append(cue)
-            yield self.tock
+        return self.send(src=sender.pre, dest=hab.kever.delpre, topic="delegate",
+                         serder=ser, attachment=icp)
 
     def sendDirect(self, hab, ends, serder, atc):
+        """Send message to each of ends"""
+        msg = bytearray(serder.raw)
+        if atc is not None:
+            msg.extend(atc)
         for ctrl, locs in ends.items():
-            witer = messengerFrom(hab=hab, pre=ctrl, urls=locs)
+            self.tell(hab, ctrl, locs, msg)
 
-            msg = bytearray(serder.raw)
-            if atc is not None:
-                msg.extend(atc)
-
-            witer.msgs.append(bytearray(msg))  # make a copy
-            self.extend([witer])
-
-            while not witer.idle:
-                _ = (yield self.tock)
-
-            self.remove([witer])
+    def tell(self, hab, pre, urls, msg):
+        """Send msg to pre at one of urls and return once sent"""
+        witer = messengerFrom(hab=hab, pre=pre, urls=urls, spawn=self.spawn)
+        try:
+            self.wait(witer.send(bytearray(msg)))  # make a copy
+        finally:
+            self.dismiss(witer)
 
     def createForward(self, hab, recp, serder, atc, topic, *, gvrsn=None):
         """Wrap a child with input attachment genus gvrsn in a `/fwd` exn
@@ -256,60 +183,48 @@ class Poster(doing.DoDoer):
         msg.extend(self.createForward(hab, recp=recp, serder=serder, atc=atc,
                                       topic=topic, gvrsn=gvrsn))
 
-        witer = messengerFrom(hab=hab, pre=mbx, urls=mailbox)
-
-        witer.msgs.append(bytearray(msg))  # make a copy
-        self.extend([witer])
-
-        try:
-            while not witer.idle:
-                yield self.tock
-        finally:
-            self.remove([witer])
-
+        self.tell(hab, mbx, mailbox, msg)
     def forwardToWitness(self, hab, ends, recp, serder, atc, topic, gvrsn=None):
-        yield from self.forward(hab, ends, recp, serder, atc, topic, gvrsn=gvrsn)
+        self.forward(hab, ends, recp, serder, atc, topic, gvrsn=gvrsn)
 
 
-class StreamPoster:
+class StreamPoster(Actor):
     """
-    DoDoer that wraps any KERI event (KEL, TEL, Peer to Peer) in a /fwd `exn` envelope and
+    Wraps any KERI event (KEL, TEL, Peer to Peer) in a /fwd `exn` envelope and
     delivers them to one of the target receiver's witnesses for store and forward
     to the intended receiver
 
     """
 
     def __init__(self, hby, recp, src=None, hab=None, mbx=None, topic=None, headers=None,
-                 essr=False, version=None, kind=None, **kwa):
+                 essr=False, version=None, kind=None):
+        super().__init__(db=hby.db)
         self.hby = hby
         self.hab = hab
         self.recp = recp
         self.src = src
-        self.messagers = []
         self.mbx = mbx
         self.topic = topic
         self.headers = headers
         self.essr = essr
         self.version = version if version is not None else getattr(hby, "version", Version)
         self.kind = kind if kind is not None else Kinds.json
-        self.evts = decking.Deck()
+        self.evts = Deck()
 
     def deliver(self):
-        """
+        """Deliver everything added with .send as one stream, or with essr as few
+        streams as fit. Returns once delivered.
+
         Returns:
-            doifiable Doist compatible generator method that processes
-                   a queue of messages and envelopes them in a `fwd` message
-                   and sends them to one of the witnesses of the receiver for
-                   store and forward.
-
-        Usage:
-            add result of doify on this method to doers list
-        """
-        doers = []
-        while self.evts:
-            doers += self._chunk()
-
-        return doers
+            list: of what the messengers got back, so Responses in case of HTTP"""
+        witers = []
+        try:
+            while self.evts:
+                witers.extend(self._chunk())
+            futures = [witer.deliver() for witer in witers]
+            return [self.wait(future) for future in futures]
+        finally:
+            self.dismiss(*witers)
 
     def _chunk(self):
         msg = bytearray()
@@ -321,18 +236,19 @@ class StreamPoster:
             # bext field can be randomized to reduce correlation based on packet size, empty for now
             msg.extend(Bexter(bext="").qb64b)
 
+        size = 0
         while self.evts:
             evt = self.evts.popleft()
-
             serder = evt["serder"]
             atc = evt["attachment"] if "attachment" in evt else b''
 
-            if self.essr and len(msg) + len(serder.raw) + len(atc) > 16384:
+            if self.essr and size and len(msg) + len(serder.raw) + len(atc) > 16384:
                 self.evts.appendleft(evt)
                 break
 
             msg.extend(serder.raw)
             msg.extend(atc)
+            size += len(serder.raw) + len(atc)
 
         if len(msg) == 0:
             return []
@@ -402,12 +318,13 @@ class StreamPoster:
         self.evts.append(evt)
 
     def sendDirect(self, hab, ends, msg):
+        """Returns list of a messenger for each of ends"""
+        witers = []
         for ctrl, locs in ends.items():
             ims = self._essrWrapper(hab, msg, ctrl) if self.essr else msg
-            self.messagers.append(streamMessengerFrom(hab=hab, pre=ctrl, urls=locs, msg=ims,
-                                                               headers=self.headers))
-
-        return self.messagers
+            witers.append(streamMessengerFrom(hab=hab, pre=ctrl, urls=locs, msg=ims,
+                                              headers=self.headers, spawn=self.spawn))
+        return witers
 
     def _essrWrapper(self, hab, msg, ctrl):
         prefixer = Prefixer(qb64=ctrl)
@@ -497,8 +414,7 @@ class StreamPoster:
         ims.extend(introduce(hab, mbx, gvrsn=self.version))
         ims.extend(msg)
 
-        self.messagers.append(streamMessengerFrom(hab=hab, pre=mbx, urls=mailbox, msg=bytes(ims)))
-        return self.messagers
+        return [streamMessengerFrom(hab=hab, pre=mbx, urls=mailbox, msg=bytes(ims))]
 
 
 class ForwardHandler:

@@ -14,7 +14,6 @@ from dataclasses import asdict
 
 import lmdb
 
-from hio.base import doing
 
 from keri import core
 from keri.kering import ConversionError
@@ -25,7 +24,7 @@ from keri.core import (Prefixer, Signer, Cigar, Siger,
 from keri.app import (PubLot, PrePrm, PreSit, PubSet,
                       Keeper, Creator, RandyCreator,
                       SaltyCreator, Creatory, Manager,
-                      KeeperDoer, Algos, riKey, openKS)
+                      Algos, riKey, openKS)
 
 
 def test_dataclasses():
@@ -535,63 +534,33 @@ def test_keeper():
     """ End Test """
 
 
-def test_keeperdoer():
+def test_keeper_lifecycle():
     """
-    KeeperDoer
+    Keeper opens, closes and clears, which upstream KeeperDoer did on enter and exit
     """
     keep0 = Keeper(name='test0', temp=True, reopen=False)
-    assert keep0.opened == False
-    assert keep0.path == None
-    assert keep0.env == None
-
-    kpDoer0 = KeeperDoer(keeper=keep0)
-    assert kpDoer0.keeper == keep0
-    assert kpDoer0.keeper.opened == False
-
     keep1 = Keeper(name='test1', temp=True, reopen=False)
-    assert keep1.opened == False
-    assert keep1.path == None
-    assert keep1.env == None
+    for keep in (keep0, keep1):
+        assert keep.opened == False
+        assert keep.path == None
+        assert keep.env == None
 
-    kpDoer1 = KeeperDoer(keeper=keep1)
-    assert kpDoer1.keeper == keep1
-    assert kpDoer1.keeper.opened == False
+    for _ in range(2):  # what was closed and cleared can be opened again
+        for keep in (keep0, keep1):
+            keep.reopen()
+            assert keep.opened
+            assert os.path.join("_test", "keri", "ks", "test") in keep.path
 
-    limit = 0.25
-    tock = 0.03125
-    doist = doing.Doist(limit=limit, tock=tock)
+        # closing one leaves the other open
+        keep0.close(clear=True)
+        assert keep0.opened == False
+        assert keep1.opened == True
 
-    doers = [kpDoer0, kpDoer1]
-    doist.doers = doers
-    doist.enter()
-    assert len(doist.deeds) == 2
-    assert [val[1] for val in doist.deeds] == [0.0, 0.0]  #  retymes
-    for doer in doers:
-        assert doer.keeper.opened
-        assert os.path.join("_test", "keri", "ks", "test") in doer.keeper.path
-
-    doist.recur()
-    assert doist.tyme == 0.03125  # on next cycle
-    assert len(doist.deeds) == 2
-    for doer in doers:
-        assert doer.keeper.opened == True
-
-    for dog, retyme, index in doist.deeds:
-        dog.close()
-
-    for doer in doers:
-        assert doer.keeper.opened == False
-        assert doer.keeper.env == None
-        assert not os.path.exists(doer.keeper.path)
-
-    #start over
-    doist.tyme = 0.0
-    doist.do(doers=doers)
-    assert doist.tyme == limit
-    for doer in doers:
-        assert doer.keeper.opened == False
-        assert doer.keeper.env == None
-        assert not os.path.exists(doer.keeper.path)
+        keep1.close(clear=True)
+        for keep in (keep0, keep1):
+            assert keep.opened == False
+            assert not os.path.exists(keep.path)
+            assert keep.env == None
 
     """End Test"""
 

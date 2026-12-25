@@ -7,13 +7,12 @@ keri.kli.commands.contacts.add module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import setupHby
+from ...common import existingHby
 
 from ....help import helping
-from ....app import Oobiery, Authenticator, Organizer, HaberyDoer
+from ....app import Oobiery, Authenticator, Organizer
 from ....recording import OobiRecord
 
 logger = ogler.getLogger()
@@ -38,82 +37,45 @@ def handler(args):
         args(Namespace): parse args namespace object
 
     """
-    name = args.name
-    base = args.base
-    bran = args.bran
-    oobi = args.oobi
-    alias = args.alias
-    fields = args.fields
-
-    addDoer = ContactAddDoer(name=name, base=base, bran=bran,
-                             oobi=oobi, alias=alias, fields=fields)
-    return [addDoer]
+    add(name=args.name, base=args.base, bran=args.bran, oobi=args.oobi, alias=args.alias,
+        fields=args.fields)
 
 
-class ContactAddDoer(doing.DoDoer):
-    """ DoDoer for adding a contact via OOBI resolution """
+def add(name, base, bran, oobi, alias, fields):
+    """ Resolve an OOBI, add its identifier to the contacts and print the contact
 
-    def __init__(self, name, base, bran, oobi, alias, fields):
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=self.hby)
-        self.oobi = oobi
-        self.alias = alias
-        self.fields = fields
-
-        doers = [self.hbyDoer, doing.doify(self.add)]
-        super(ContactAddDoer, self).__init__(doers=doers)
-
-    def add(self, tymth, tock=0.0):
-        """ Resolves OOBI and creates contact
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        oobi (str): URL to resolve
+        alias (str|None): alias for the contact
+        fields (list[str]|None): of the form key=value to add to the contact
+    """
+    with existingHby(name=name, base=base, bran=bran) as hby:
         obr = OobiRecord(date=helping.nowIso8601())
-        if self.alias:
-            obr.oobialias = self.alias
+        if alias:
+            obr.oobialias = alias
 
-        self.hby.db.oobis.put(keys=(self.oobi,), val=obr)
+        hby.db.oobis.put(keys=(oobi,), val=obr)
 
-        obi = Oobiery(hby=self.hby)
-        authn = Authenticator(hby=self.hby)
-        self.extend(obi.doers)
-        self.extend(authn.doers)
+        Oobiery.start(hby=hby)
+        Authenticator.start(hby=hby)
 
-        # Wait for resolution
-        while not self.hby.db.roobi.get(keys=(self.oobi,)):
-            yield 0.25
+        cid = hby.until(lambda: hby.db.roobi.get(keys=(oobi,))).cid
 
-        resolved = self.hby.db.roobi.get(keys=(self.oobi,))
-        cid = resolved.cid
-
-        org = Organizer(hby=self.hby)
+        org = Organizer(hby=hby)
 
         data = {}
-        if self.alias:
-            data['alias'] = self.alias
-
-        if self.fields:
-            for field in self.fields:
-                if '=' not in field:
-                    print(f"Invalid field format: {field}. Use key=value")
-                    self.remove([self.hbyDoer, *obi.doers, *authn.doers])
-                    return
-                key, val = field.split('=', 1)
-                data[key] = val
+        if alias:
+            data['alias'] = alias
+        for field in fields or []:
+            if '=' not in field:
+                print(f"Invalid field format: {field}. Use key=value")
+                return
+            key, val = field.split('=', 1)
+            data[key] = val
 
         org.update(cid, data)
 
-        contact = org.get(cid)
-        print(json.dumps(contact, indent=2))
-
-        self.remove([self.hbyDoer, *obi.doers, *authn.doers])
+        print(json.dumps(org.get(cid), indent=2))

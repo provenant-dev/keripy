@@ -6,7 +6,7 @@ tests delegation primaily from keri.core.eventing
 import datetime
 import os
 
-from hio.help import ogler
+from keri.help import ogler
 
 
 from keri.kering import Version, Vrsn_1_0, Vrsn_2_0, Ilks, Kinds

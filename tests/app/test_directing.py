@@ -7,28 +7,24 @@ tests.db.dbing module
 import logging
 import os
 
-from hio.base import doing
-from hio.help import ogler
-from hio.core.tcp import clienting, serving
 
 from keri import Version, Kinds
+from keri.help import ogler
 from keri.core import Salter, Diger, MtrDex, incept
-from keri.app import Director, Directant, Reactor, openHby, runController
-from keri.demo import setupDemoController
+from keri.app import Director, openHby
+
+from tests.crewing import crewing, refused
 
 
 
-def test_directing_defaults_use_hab_version_and_kind():
-    with openHby(name="director-defaults", base="test") as hby:
+def test_directing_defaults_use_hab_version_and_kind(unused_tcp_port):
+    with openHby(name="director-defaults", base="test") as hby, crewing() as crew:
         hab = hby.makeHab(name="director-defaults", kind=Kinds.cesr)
-        client = clienting.Client(host='127.0.0.1', port=5631)
+        node = crew.direct(hab, Director, remotePort=unused_tcp_port)
 
-        director = Director(hab=hab, client=client)
-        reactor = Reactor(hab=hab, client=client)
-
-        assert director.version == Version
-        assert director.kind == Kinds.cesr
-        assert reactor.parser.version == Version
+        assert crew.get(node.director.version) == Version
+        assert crew.get(node.director.kind) == Kinds.cesr
+        assert crew.get(node.reactor.parser).version == Version
 
 
 def test_directing_basic(unused_tcp_port_factory):
@@ -68,108 +64,75 @@ def test_directing_basic(unused_tcp_port_factory):
     with (openHby(name="eve", base="test") as eveHby,
           openHby(name="bob", base="test") as bobHby):
 
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(limit=limit, tock=tock)
-
         bobPort = unused_tcp_port_factory()
         evePort = unused_tcp_port_factory()
 
-        # setup bob
         bobHab = bobHby.makeHab(name="Bob", secrecies=bobSecrecies, kind=Kinds.cesr)
         assert bobHab.iserder.said == bobSerder.said
         assert bobHab.pre == bob
 
-        bobClient = clienting.Client(tymth=doist.tymen(), host='127.0.0.1', port=evePort)
-        bobClientDoer = clienting.ClientDoer(tymth=doist.tymen(), client=bobClient)
-
-        bobDirector = Director(hab=bobHab, client=bobClient)
-        assert bobDirector.hab == bobHab
-        assert bobDirector.client == bobClient
-        assert id(bobDirector.hab.kvy.kevers) == id(bobHab.kevers)
-        assert bobDirector.hab.kvy.db == bobHby.db
-
-        bobReactor = Reactor(hab=bobHab, client=bobClient)
-        assert bobReactor.hab == bobHab
-        assert bobReactor.client == bobClient
-        assert id(bobReactor.hab.kvy.kevers) == id(bobHab.kevers)
-        assert bobReactor.hab.kvy.db == bobHby.db
-        assert id(bobReactor.parser.ims) == id(bobReactor.client.rxbs)
-        assert id(bobReactor.client.rxbs) == id(bobDirector.client.rxbs)
-
-        bobServer = serving.Server(host="", port=bobPort)
-        bobServerDoer = serving.ServerDoer(server=bobServer)
-
-        bobDirectant = Directant(hab=bobHab, server=bobServer)
-        assert bobDirectant.hab == bobHab
-        assert bobDirectant.server == bobServer
-        # Bob's Reactants created on demand
-
-        # setup eve
         eveHab = eveHby.makeHab(name="Eve", secrecies=eveSecrecies, kind=Kinds.cesr)
-        print(eveHab.iserder.pretty())
-        print(eveSerder.pretty())
         assert eveHab.iserder.said == eveSerder.said
         assert eveHab.pre == eve
 
-        eveClient = clienting.Client(tymth=doist.tymen(), host='127.0.0.1', port=bobPort)
-        eveClientDoer = clienting.ClientDoer(tymth=doist.tymen(), client=eveClient)
+        with crewing() as crew:
+            parties = {}
+            for hab, hby, local, remote in ((bobHab, bobHby, bobPort, evePort),
+                                            (eveHab, eveHby, evePort, bobPort)):
+                node = crew.direct(hab, Director, remotePort=remote, localPort=local)
+                for actor in (node.director, node.reactor, node.directant):
+                    assert crew.get(actor.hab) is hab
+                    assert crew.alive(actor)
+                assert crew.get(node.reactor.kevery).db is hby.db
+                parties[hab.pre] = node
 
-        eveDirector = Director(hab=eveHab, client=eveClient)
-        assert eveDirector.hab == eveHab
-        assert eveDirector.client == eveClient
-        assert id(eveDirector.hab.kvy.kevers) == id(eveHab.kevers)
-        assert eveDirector.hab.kvy.db == eveHby.db
+            for node, msg in ((parties[bob], b"Hi Eve I am  Bob"),
+                              (parties[eve], b"Hi Bob its me Eve")):
+                crew.get(node.client.send(msg))
 
-        eveReactor = Reactor(hab=eveHab, client=eveClient)
-        assert eveReactor.hab == eveHab
-        assert eveReactor.client == eveClient
-        assert id(eveReactor.hab.kvy.kevers) == id(eveHab.kevers)
-        assert eveReactor.hab.kvy.db == eveHby.db
-        assert id(eveReactor.parser.ims) == id(eveReactor.client.rxbs)
-        assert id(eveReactor.client.rxbs) == id(eveDirector.client.rxbs)
+            # A greeting is not CESR, so the other side flushes it. Prove that by
+            # sending an event after it until the event is accepted.
+            for node, pre, other in ((parties[bob], bob, eveHab), (parties[eve], eve, bobHab)):
+                def accepted():
+                    crew.get(node.director.sendOwnInception())
+                    return pre in other.kevers
+                crew.wait(accepted, what="event after a flushed greeting")
 
-        eveServer = serving.Server(host="", port=evePort)
-        eveServerDoer = serving.ServerDoer(server=eveServer)
+            for node in parties.values():  # bad input stopped nobody
+                assert all(crew.alive(actor) for actor in vars(node).values())
 
-        eveDirectant = Directant(hab=eveHab, server=eveServer)
-        assert eveDirectant.hab == eveHab
-        assert eveDirectant.server == eveServer
-        # Eve's Reactants created on demand
-
-        bobMsgTx = b"Hi Eve I am  Bob"
-        bobDirector.client.tx(bobMsgTx)
-
-        eveMsgTx = b"Hi Bob its me Eve"
-        eveDirector.client.tx(eveMsgTx)
-
-        doers = [bobClientDoer, bobDirector, bobReactor, bobServerDoer, bobDirectant,
-                 eveClientDoer, eveDirector, eveReactor, eveServerDoer, eveDirectant]
-        doist.do(doers=doers)
-        assert doist.tyme == limit
-
-        assert bobClient.opened is False
-        assert bobServer.opened is False
-        assert eveClient.opened is False
-        assert eveServer.opened is False
-
-        assert not bobClient.txbs
-        ca, ix = list(eveServer.ixes.items())[0]
-        eveMsgRx = bytes(ix.rxbs)  # ColdStart Error flushes buffer
-        assert eveMsgRx == b''
-        # assert eveMsgRx == bobMsgTx
-
-        assert not eveClient.txbs
-        ca, ix = list(bobServer.ixes.items())[0]
-        bobMsgRx = bytes(ix.rxbs)  # ColdStart Error flushes buffer
-        assert bobMsgRx == b''
-        # assert bobMsgRx == eveMsgTx
+        # every socket is closed
+        assert refused(bobPort)
+        assert refused(evePort)
 
     assert not os.path.exists(eveHby.db.path)
     assert not os.path.exists(bobHby.db.path)
 
     ogler.resetLevel(level=ogler.level)
     """End Test"""
+
+
+def test_reactor_receipts_events_of_remote(unused_tcp_port):
+    """New here: upstream has no test that fails when the connecting side does
+    not receipt the events it gets back over its own connection."""
+    with openHby(name="eve", base="test") as eveHby, \
+            openHby(name="bob", base="test") as bobHby, \
+            crewing() as crew:
+        eveHab = eveHby.makeHab(name="Eve")
+        bobHab = bobHby.makeHab(name="Bob")
+        crew.listen(eveHab, unused_tcp_port)
+        node = crew.direct(bobHab, Director, remotePort=unused_tcp_port)
+
+        crew.get(node.director.sendOwnInception())
+        crew.wait(lambda: bobHab.pre in eveHab.kevers, what="Bob's inception at Eve")
+        crew.wait(lambda: eveHab.pre in bobHab.kevers, what="Eve's inception at Bob")
+
+        def receiptors():
+            """Who receipted Eve's inception, as Eve's own database has it"""
+            return {keys[2] for keys, _ in eveHab.db.vrcs.getTopItemIter(
+                keys=(eveHab.pre, eveHab.kever.serder.said))}
+
+        crew.wait(lambda: bobHab.pre in receiptors(), what="Bob's receipt at Eve")
 
 
 def test_runcontroller_demo(unused_tcp_port_factory):
@@ -191,13 +154,15 @@ def test_runcontroller_demo(unused_tcp_port_factory):
                                                 path=name,
                                                 temp=True)]
 
-    doers = setupDemoController(secrecies=secrecies,
-                                name=name,
-                                remotePort=remote,
-                                localPort=local,
-                                kind=Kinds.cesr)
-
-    runController(doers=doers, expire=expire)
+    with crewing() as crew:
+        hby = crew.runDemo(expire=expire,
+                           secrecies=secrecies,
+                           name=name,
+                           remotePort=remote,
+                           localPort=local,
+                           kind=Kinds.cesr)
+    assert not hby.db.opened
+    assert refused(local)
 
     ogler.resetLevel(level=ogler.level)
     """End Test"""

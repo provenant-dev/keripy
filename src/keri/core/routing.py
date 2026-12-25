@@ -7,7 +7,8 @@ import datetime
 import logging
 import re
 
-from hio.help import decking, ogler
+from ..acting import owned
+from ..help import decking, ogler
 
 from ..db import fetchTsgs
 from ..help import helping
@@ -131,9 +132,15 @@ class Revery:
             local:"""
         self.db = db
         self.rtr = rtr if rtr is not None else Router()
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else decking.Cues()
         self.lax = True if lax else False  # promiscuous mode
         self.local = True if local else False  # local vs nonlocal restrictions
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.db, "scribe", None)
+
 
     @property
     def prefixes(self):
@@ -141,6 +148,7 @@ class Revery:
         Returns .db.prefixes"""
         return self.db.prefixes
 
+    @owned
     def processReply(self, serder, cigars=None, tsgs=None, **kwa):
         """
         Process one reply message with either attached nontrans signing couples
@@ -181,6 +189,7 @@ class Revery:
         diger = Diger(qb64=serder.said)
         self.rtr.dispatch(serder=serder, diger=diger, cigars=cigars, tsgs=tsgs, **kwa)
 
+    @owned
     def acceptReply(
         self, serder, saider, route, aid, osaider=None, cigars=None, tsgs=None
     ):
@@ -431,6 +440,7 @@ class Revery:
 
         return accepted
 
+    @owned
     def updateReply(
         self,
         *,
@@ -468,6 +478,7 @@ class Revery:
             quadkeys = (saider.qb64, prefixer.qb64, f"{seqner.sn:032x}", diger.qb64)
             self.db.tsgs.put(keys=quadkeys, vals=sigers)
 
+    @owned
     def removeReply(self, saider):
         """Remove Reply SAD artifacts given by saider.
 
@@ -481,6 +492,7 @@ class Revery:
             self.db.rpys.rem(keys=keys)
             self.db.sdts.rem(keys=keys)
 
+    @owned
     def escrowReply(
         self, *, serder, saider, dater, route, prefixer, snumber, sdiger, sigers
     ):
@@ -504,6 +516,7 @@ class Revery:
         self.db.tsgs.put(keys=quadkeys, vals=sigers)
         self.db.rpes.put(keys=(route,), vals=[saider])
 
+    @owned
     def processEscrowReply(self):
         """Process escrows for reply messages.
 

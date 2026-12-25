@@ -5,35 +5,36 @@ keri.app.indirecting module
 
 simple indirect mode demo support classes
 """
-import datetime
 import platform
+import threading
+from functools import partial
+from types import SimpleNamespace
+from urllib.parse import urlparse
 import falcon
 import time
 import sys
 import traceback
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.core import http, tcp
-from hio.core.tcp import serving
-from hio.help import decking, ogler
+from ..acting import Actor, Poll, clock, halt
+from ..help import Cues, Deck, ogler
 
-from ..kering import (Version, Roles, Ilks, Kinds,
+from ..kering import (Version, Roles, Schemes, Ilks, Kinds,
                       MissingEntryError)
 from ..recording import TopicsRecord
 from ..core import (Kevery, parsing, routing, serdering,
                     Counter, receipt, Codens)
-from ..db import BaserDoer
 from ..end import loadEnds as loadEndingEnds
 from ..help import nowUTC
 from ..peer import Exchanger
 
 from .habbing import GroupHab
-from .directing import Directant
+from .directing import Correspondent, Directant
 from .storing import Mailboxer, Respondant
-from .httping import Clienter, createCESRRequest, parseCesrHttpRequest, CESR_CONTENT_TYPE
+from .httping import createCESRRequest, parseCesrHttpRequest, CESR_CONTENT_TYPE
 from .forwarding import ForwardHandler
-from .agenting import httpClient
+from .clienting import EventSource
+from .serving import HttpServer
 from .oobiing import Oobiery, loadEnds as loadOobiingEnds
 
 logger = ogler.getLogger()
@@ -42,12 +43,26 @@ logger = ogler.getLogger()
 def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPort=5632,
                  keypath=None, certpath=None, cafilepath=None, **kwa):
     """
-    Setup witness controller and doers"""
+    Setup witness controller and start its actors
+
+    Parameters:
+        hby (Habery): database environment of the witness
+        alias (str): name of the witness Hab, which is made when it does not exist
+        mbx (Mailboxer|None): storage for mailboxes. None means open one
+        aids (list|None): prefixes of controllers to witness for. None means any
+        tcpPort (int|None): TCP port to listen on. None means no TCP
+        httpPort (int): HTTP port to listen on
+        keypath (str|None): file path of TLS private key
+        certpath (str|None): file path of TLS signed certificate
+        cafilepath (str|None): file path of TLS CA certificate chain
+        kwa: other arguments of Habery.makeHab
+
+    Returns:
+        list: ActorRefs of started actors. All stop at hby.close()"""
     host = "0.0.0.0"
     if platform.system() == "Windows":
         host = "127.0.0.1"
-    cues = decking.Deck()
-    doers = []
+    cues = Cues()  # of all processors, sent to Witness
 
     # make hab
     hab = hby.habByName(name=alias)
@@ -60,15 +75,13 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
     verfer = Verifier(hby=hby, reger=reger)
 
     mbx = mbx if mbx is not None else Mailboxer(name=alias, base=hby.base, temp=hby.temp)
+    mbx.master = hby.db  # one writer for both
     forwarder = ForwardHandler(hby=hby, mbx=mbx)
     exchanger = Exchanger(hby=hby, handlers=[forwarder])
-    clienter = Clienter()
-    oobiery = Oobiery(hby=hby, clienter=clienter)
 
     app = falcon.App(cors_enable=True)
     loadEndingEnds(app=app, hby=hby, default=hab.pre)
     loadOobiingEnds(app=app, hby=hby, prefix="/ext")
-    rep = Respondant(hby=hby, mbx=mbx, aids=aids)
 
     rvy = routing.Revery(db=hby.db, cues=cues)
     kvy = Kevery(db=hby.db,
@@ -88,6 +101,7 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
                  cues=cues)
 
     tvy.registerReplyRoutes(router=rvy.rtr)
+
     parser_version = kwa.get("version", hby.version)
     parser = parsing.Parser(framed=True,
                             kvy=kvy,
@@ -96,459 +110,221 @@ def setupWitness(hby, alias="witness", mbx=None, aids=None, tcpPort=5631, httpPo
                             rvy=rvy,
                             version=parser_version)
 
-    httpEnd = HttpEnd(rxbs=parser.ims, mbx=mbx)
+    httpEnd = HttpEnd(mbx=mbx, parser=parser)
     app.add_route("/", httpEnd)
-    receiptEnd = ReceiptEnd(hab=hab, inbound=cues, aids=aids, version=parser_version)
+    receiptEnd = ReceiptEnd(hab=hab, aids=aids, version=parser_version)
     app.add_route("/receipts", receiptEnd)
     queryEnd = QueryEnd(hab=hab, reger=reger)
     app.add_route("/query", queryEnd)
 
-    server = createHttpServer(host, httpPort, app, keypath, certpath, cafilepath)
-    if not server.reopen():
-        raise RuntimeError(f"cannot create http server on port {httpPort}")
-    httpServerDoer = http.ServerDoer(server=server)
+    refs = [Witness.start(hby=hby, hab=hab, kvy=kvy, tvy=tvy, rvy=rvy, exc=exchanger, cues=cues,
+                          mbx=mbx, reger=reger, aids=aids, queries=httpEnd.qrycues),
+            Oobiery.start(hby=hby)]
+    try:
+        try:
+            refs.append(createHttpServer(host, httpPort, app, keypath, certpath, cafilepath,
+                                         db=hby.db))
+        except OSError as ex:
+            raise RuntimeError(f"cannot create http server on port {httpPort}") from ex
 
-    # setup doers
-    regDoer = BaserDoer(baser=reger)
+        if tcpPort is not None:
+            try:
+                refs.append(Directant.start(hab=hab, port=tcpPort, verifier=verfer))
+            except OSError as ex:
+                raise RuntimeError(f"cannot create tcp server on port {tcpPort}") from ex
+    except RuntimeError:
+        halt(*reversed(refs))
+        raise
 
-    if tcpPort is not None:
-        server = serving.Server(host="", port=tcpPort)
-        if not server.reopen():
-            raise RuntimeError(f"cannot create tcp server on port {tcpPort}")
-        serverDoer = serving.ServerDoer(server=server)
-
-        directant = Directant(hab=hab, server=server, verifier=verfer)
-        doers.extend([directant, serverDoer])
-
-    witStart = WitnessStart(hab=hab, parser=parser, cues=receiptEnd.outbound,
-                            kvy=kvy, tvy=tvy, rvy=rvy, exc=exchanger, replies=rep.reps,
-                            responses=rep.cues, queries=httpEnd.qrycues)
-
-    doers.extend([regDoer, httpServerDoer, rep, witStart, receiptEnd, *oobiery.doers])
-    return doers
+    return refs
 
 
-def createHttpServer(host, port, app, keypath=None, certpath=None, cafilepath=None):
+def createHttpServer(host, port, app, keypath=None, certpath=None, cafilepath=None, db=None):
     """
     Create an HTTP or HTTPS server depending on whether TLS key material is present
 
     Parameters:
-        host (str): host to bind to for this server, or None for default of
-            '0.0.0.0', all ifaces
-        port (int): port to listen on for all HTTP(s) server instances
-        app (Any): WSGI application instance to pass to the http.Server
-            instance
-        keypath (string): the file path to the TLS private key
-        certpath (string): the file path to the TLS signed certificate
-            (public key)
+        host(str) : host to bind to for this server, or None for default of '0.0.0.0', all ifaces
+        port (int)         : port to listen on for all HTTP(s) server instances
+        app (falcon.App)   : application instance to pass to the http.Server instance
+        keypath (string)   : the file path to the TLS private key
+        certpath (string)  : the file path to the TLS signed certificate (public key)
         cafilepath (string): the file path to the TLS CA certificate chain file
-
+        db (LMDBer|None)   : database whose Scribe runs the responders of app
     Returns:
-        hio.core.http.Server"""
+        ActorRef: of started HttpServer. Its port is bound, or OSError raised"""
+    kwa = dict()
     if keypath is not None and certpath is not None and cafilepath is not None:
-        servant = tcp.ServerTls(certify=False,
-                                keypath=keypath,
-                                certpath=certpath,
-                                cafilepath=cafilepath,
-                                port=port)
-        server = http.Server(host=host, port=port, app=app, servant=servant)
-    else:
-        server = http.Server(host=host, port=port, app=app)
-    return server
+        kwa = dict(keypath=keypath, certpath=certpath, cafilepath=cafilepath)
+    return HttpServer.start(app, host=host, port=port, db=db, **kwa)
 
 
-class WitnessStart(doing.DoDoer):
-    """ Doer to print witness prefix after initialization"""
+class Witness(Actor):
+    """ Coordinates the parts of a witness. Processes escrows and routes the cues of
+    its processors, each to who can respond to it.
 
-    def __init__(self, hab, parser, kvy, tvy, rvy, exc, cues=None, replies=None, responses=None, queries=None, **opts):
+    Closes the databases of the witness, other than those of its Habery, when it
+    stops."""
+
+    Period = 0.25  # seconds between processing escrows
+
+    def __init__(self, hby, hab, kvy, tvy, rvy, exc, cues, mbx, reger=None,
+                 aids=None, queries=None):
+        """
+        Parameters:
+            hby (Habery): of the witness
+            hab (Hab): of the witness
+            kvy (Kevery): processor of key events
+            tvy (Tevery|None): processor of transaction events
+            rvy (Revery): processor of reply messages
+            exc (Exchanger): processor of exn messages
+            cues (Cues): of these processors
+            mbx (Mailboxer): storage for mailboxes
+            reger (Reger|None): database of tvy
+            aids (list|None): prefixes of controllers to witness for. None means any
+            queries (Deck|None): gets each cue about a mailbox query, for the
+                connection on which the query came in"""
+        super().__init__(db=hby.db)
+        self.hby = hby
         self.hab = hab
-        self.parser = parser
         self.kvy = kvy
         self.tvy = tvy
         self.rvy = rvy
         self.exc = exc
-        self.queries = queries if queries is not None else decking.Deck()
-        self.replies = replies if replies is not None else decking.Deck()
-        self.responses = responses if responses is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues
+        self.mbx = mbx
+        self.reger = reger
+        self.aids = aids
+        self.queries = queries if queries is not None else Deck()
 
-        doers = [doing.doify(self.start), doing.doify(self.msgDo), doing.doify(self.escrowDo), doing.doify(self.cueDo)]
-        super().__init__(doers=doers, **opts)
+    @property
+    def respondant(self):
+        """Proxy of Respondant that sends what cues call for"""
+        return self.child(Respondant, hby=self.hby, mbx=self.mbx, aids=self.aids)
 
-    def start(self, tymth=None, tock=0.0, **kwa):
-        """ Prints witness name and prefix
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while not self.hab.inited:
-            yield self.tock
-
+    def opened(self):
+        self.cues.subscribe(self.me.cue)
         print("Witness", self.hab.name, ":", self.hab.pre)
+        self.sweep()
 
-    def msgDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatibile generator method (doer dog) to process
-            incoming message stream of .kevery
+    def closed(self):
+        self.cues.subscribe(None)
+        for db in (self.mbx, self.reger):
+            if db is not None and db.opened:
+                db.close(clear=db.temp)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+    def sweep(self):
+        """Process escrows, again after .Period seconds"""
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
-        Usage:
-            add result of doify on this method to doers list
+    def processEscrows(self):
+        """Process escrows of each processor"""
+        self.kvy.processEscrows()
+        self.rvy.processEscrowReply()
+        if self.tvy is not None:
+            self.tvy.processEscrows()
+        self.exc.processEscrow()
 
-        Returns:
-            generator: doifiable Doist compatible generator method"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.parser.ims:
-            logger.debug("Client %s received:\n%s\n...\n", self.kvy, self.parser.ims[:1024])
-        done = yield from self.parser.parsator(local=True)  # process messages continuously
-        return done  # should nover get here except forced close
-
-    def escrowDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            .kevery and .tevery escrows.
+    def cue(self, cue):
+        """Pass on one cue of a processor
 
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+            cue (dict): kind "stream" is a mailbox query. The rest goes to the
+                Respondant"""
+        if cue["kin"] == "stream":
+            self.queries.append(cue)
+        else:
+            self.respondant.cue.defer(cue)
 
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.kvy.processEscrows()
-            self.rvy.processEscrowReply()
-            if self.tvy is not None:
-                self.tvy.processEscrows()
-            self.exc.processEscrow()
-
-            yield
-
-    def cueDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            .kevery.cues deque
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
-
-        Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.cues:
-                cue = self.cues.pull()  # self.cues.popleft()
-                cueKin = cue["kin"]
-                if cueKin == "stream":
-                    self.queries.append(cue)
-                else:
-                    self.responses.append(cue)
-                yield self.tock
-            yield self.tock
-
-class Indirector(doing.DoDoer):
+class Indirector(Correspondent):
     """
-    Base class for Indirect Mode KERI Controller Doer with habitat and
-    TCP Clients for talking to witnesses
-
-    Subclass of DoDoer with doers list from do generator methods: .msgDo, .cueDo, and .escrowDo.
-
-    Enables continuous scheduling of doers (do generator instances or functions)
-
-    Implements Doist like functionality to allow nested scheduling of doers.
-    Each DoDoer runs a list of doers like a Doist but using the tyme from its
-    injected tymist as injected by its parent DoDoer or Doist.
-
-    Scheduling hierarchy: Doist->DoDoer...->DoDoer->Doers
+    Base class for indirect mode KERI controller with habitat and a TCP client for
+    talking to a witness
 
     Attributes:
-        .done is Boolean completion state:
-                True means completed
-                Otherwise incomplete. Incompletion maybe due to close or abort.
+        hab (Habitat): local controller's context
+        client (ActorProxy): of TcpClient, operated elsewhere"""
 
-            .opts is dict of injected options for its generator .do
-            .doers is list of Doers or Doer like generator functions
-
-    Attributes:
-        hab (Habitat: local controller's context
-        client (serving.Client): hio TCP client instance.
-            Assumes operated by another doer.
-
-    Properties:
-        tyme (float): relative cycle time of associated Tymist, obtained
-            via injected .tymth function wrapper closure.
-        tymth (function): function wrapper closure returned by Tymist .tymeth()
-            method.  When .tymth is called it returns associated Tymist .tyme.
-            .tymth provides injected dependency on Tymist tyme base.
-        tock (float): desired time in seconds between runs or until next run,
-            non negative, zero means run asap
-
-    Methods:
-        .wind  injects ._tymth dependency from associated Tymist to get its .tyme
-        .__call__ makes instance callable
-        Appears as generator function that returns generator
-        .do is generator method that returns generator
-        .enter is enter context action method
-        .recur is recur context action method or generator method
-        .clean is clean context action method
-        .exit is exit context method
-        .close is close context method
-        .abort is abort context method
-
-    Hidden:
-        ._tymth is injected function wrapper closure returned by .tymen() of
-        associated Tymist instance that returns Tymist .tyme. when called.
-
-        ._tock is hidden attribute for .tock property"""
-
-    def __init__(self, hab, client, direct=True, doers=None, **kwa):
+    def __init__(self, hab, client, direct=True):
         """
         Initialize instance.
 
-        Inherited Parameters:
-            tymist: Tymist instance
-            tock: float seconds initial value of .tock
-            doers: list of doers (do generator instances, functions or methods)
-
         Parameters:
-            hab: Habitat instance of local controller's context
-            client: TCP Client instance
-            direct: Boolean, True means direwct mode process cured receipts
+            hab (Habitat): local controller's context
+            client (ActorProxy): of TcpClient
+            direct (bool): True means direct mode process cured receipts
                 False means indirect mode don't process cue'ed receipts"""
-        self.hab = hab
-        self.client = client  # use client for both rx and tx
-        self.direct = True if direct else False
-        self.kevery = Kevery(db=self.hab.db,
-                            lax=False,
-                            local=False,
-                            cloned=not self.direct,
-                            direct=self.direct)
-        self.parser = parsing.Parser(ims=self.client.rxbs,
-                                     framed=True,
-                                     kvy=self.kevery,
-                                     version=self.hab.psr.version)
-        doers = doers if doers is not None else []
-        doers.extend([doing.doify(self.msgDo),
-                      doing.doify(self.escrowDo)])
-        if self.direct:
-            doers.extend([doing.doify(self.cueDo)])
+        self.direct = bool(direct)
+        super().__init__(hab, Kevery(db=hab.db, lax=False, local=False,
+                                     cloned=not self.direct, direct=self.direct),
+                         cued=self.direct)
+        self.client = client
 
-        super(Indirector, self).__init__(doers=doers, **kwa)
-        if self.tymth:
-            self.client.wind(self.tymth)
+    def opened(self):
+        super().opened()
+        self.client.subscribe.defer(self.me.received)
 
-    def wind(self, tymth):
-        """
-        Inject new tymist.tymth as new ._tymth. Changes tymist.tyme base.
-        Updates winds .tymer .tymth"""
-        super(Indirector, self).wind(tymth)
-        self.client.wind(tymth)
-
-    def msgDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatibile generator method (doer dog) to process
-            incoming message stream of .kevery
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
-
-        Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list
-
-        Returns:
-            generator: doifiable Doist compatible generator method"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.parser.ims:
-            logger.debug("Client %s received:\n%s\n...\n", self.hab.pre, self.parser.ims[:1024])
-        done = yield from self.parser.parsator(local=True)  # process messages continuously
-        return done  # should nover get here except forced close
-
-    def cueDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            .kevery.cues deque
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
-
-        Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            for msg in self.hab.processCuesIter(self.kevery.cues):
-                self.sendMessage(msg, label="chit or receipt")
-                yield  # throttle just do one cue at a time
-            yield
-
-    def escrowDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            .kevery escrows.
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
-
-        Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.kevery.processEscrows()
-            yield
-
-    def sendMessage(self, msg, label=""):
-        """
-        Sends message msg and loggers label if any"""
-        self.client.tx(msg)  # send to remote
-        logger.debug("%s sent %s:\n%s\n\n", self.hab.pre, label, bytes(msg))
+    def transmit(self, msg):
+        self.client.send.defer(bytes(msg))
 
 
-class MailboxDirector(doing.DoDoer):
+class MailboxDirector(Actor):
     """
-    Class for Indirect Mode KERI Controller Doer with habitat and
-    TCP Clients for talking to witnesses
-
-    Subclass of DoDoer with doers list from do generator methods: .msgDo, .cueDo, and .escrowDo.
-
-    Enables continuous scheduling of doers (do generator instances or functions)
-
-    Implements Doist like functionality to allow nested scheduling of doers.
-    Each DoDoer runs a list of doers like a Doist but using the tyme from its
-    injected tymist as injected by its parent DoDoer or Doist.
-
-    Scheduling hierarchy: Doist->DoDoer...->DoDoer->Doers
+    Fetches messages from the mailboxes of local identifiers and processes them. Has
+    a Poller for each witness and mailbox of each identifier.
 
     Attributes:
-        .done is Boolean completion state:
-                True means completed
-                Otherwise incomplete. Incompletion maybe due to close or abort.
-
-            .opts is dict of injected options for its generator .do
-            .doers is list of Doers or Doer like generator functions
-
-    Attributes:
-        hby (Habitat: local controller's context
-
-    Properties:
         hby (Habery): the Habery in which mailbox messages are routed
+        topics (list): mailbox topics to fetch
         verifier (Verifier): TEL event acceptor and validator
         exchanger (Exchanger): Exchange (exn) message delivery component
-        rep (Respondant): Respondant for reply messages
-        cues (Deck): Queue for new actions to schedule shared between the Revery, Kevery (and Kever), and Tevery (and Tever)
+        kvy (Kevery): processor of key events
+        rvy (Revery): processor of reply messages
+        tvy (Tevery|None): processor of transaction events
+        cues (Cues): of these processors
+        times (dict): datetime of last message received, keyed by topic"""
 
-    Methods:
-        .wind  injects ._tymth dependency from associated Tymist to get its .tyme
-        .__call__ makes instance callable
-        Appears as generator function that returns generator
-        .do is generator method that returns generator
-        .enter is enter context action method
-        .recur is recur context action method or generator method
-        .clean is clean context action method
-        .exit is exit context method
-        .close is close context method
-        .abort is abort context method
+    Period = 0.25  # seconds between processing escrows
 
-    Hidden:
-        ._tymth is injected function wrapper closure returned by .tymen() of
-        associated Tymist instance that returns Tymist .tyme. when called.
-
-        ._tock is hidden attribute for .tock property"""
-
-    def __init__(self, hby, topics, ims=None, verifier=None, kvy=None, exc=None, rep=None, cues=None, rvy=None,
-                 tvy=None, witnesses=True, version=None, gvrsn=None, kind=None, **kwa):
+    def __init__(self, hby, topics, verifier=None, kvy=None, exc=None, cues=None, rvy=None,
+                 tvy=None, witnesses=True, version=None, gvrsn=None, kind=None):
         """
         Initialize instance.
 
-        Inherited Parameters:
-            tymist: Tymist instance
-            tock: float seconds initial value of .tock
-            doers: list of doers (do generator instances, functions or methods)
-
         Parameters:
-            hab: Habitat instance of local controller's context
-            client: TCP Client instance
-            direct: Boolean, True means direwct mode process cured receipts
-                False means indirect mode don't process cue'ed receipts"""
+            hby (Habery): the Habery in which mailbox messages are routed
+            topics (list): mailbox topics to fetch
+            verifier (Verifier|None): for TEL events
+            kvy (Kevery|None): processor of key events. None means make one
+            exc (Exchanger|None): processor of exn messages
+            cues (Cues|None): for processors made here
+            rvy (Revery|None): processor of reply messages. None means make one
+            tvy (Tevery|None): processor of transaction events. None means make one
+                when there is a verifier
+            witnesses (bool): True means poll witnesses too, else only mailboxes
+            version (Versionage|None): protocol version of messages
+            gvrsn (Versionage|None): genus version of messages
+            kind (str|None): serialization kind of queries"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.verifier = verifier
         self.exchanger = exc
-        self.rep = rep
         self.topics = topics
-        self.pollers = list()
         self.prefixes = oset()
-        self.cues = cues if cues is not None else decking.Deck()
+        self.polled = set()  # (prefix, witness or mailbox) of each Poller
+        self.cues = cues if cues is not None else Cues()
         self.witnesses = witnesses
         self.version = version
         self.gvrsn = version if gvrsn is None else gvrsn
         self.kind = kind
-
-        self.ims = ims if ims is not None else bytearray()
-
-        doers = []
-        doers.extend([doing.doify(self.pollDo),
-                      doing.doify(self.msgDo),
-                      doing.doify(self.escrowDo)])
+        self.times = dict()
 
         self.rtr = routing.Router()
         self.rvy = rvy if rvy is not None else routing.Revery(db=self.hby.db, rtr=self.rtr, cues=cues,
                                                               lax=True, local=False)
 
-        #  needs unique kevery with ims per remoter connnection
+        # needs unique kevery with ims per remoter connnection
         self.kvy = kvy if kvy is not None else Kevery(db=self.hby.db,
                                                         cues=self.cues,
                                                         rvy=self.rvy,
@@ -568,63 +344,47 @@ class MailboxDirector(doing.DoDoer):
             self.tvy = None
 
         self._registerAuxiliaryRoutes()
-        parser_version = self.version if self.version is not None else Version
-        self.parser = parsing.Parser(ims=self.ims,
-                                     framed=True,
+
+        self.parser = parsing.Parser(framed=True,
                                      kvy=self.kvy,
                                      tvy=self.tvy,
                                      exc=self.exchanger,
                                      rvy=self.rvy,
                                      vry=self.verifier,
-                                     version=parser_version)
-
-        super(MailboxDirector, self).__init__(doers=doers, **kwa)
+                                     version=self.version if self.version is not None else Version)
 
     def _registerAuxiliaryRoutes(self):
-        """Use the Habery's IPEX handler with the mailbox's own processors."""
+        """Bind this inbound query and reply pipeline to configured services."""
         auxiliary = getattr(self.hby.kvy.queryHandler, "__self__", None)
         if auxiliary is not None:
             from ..acdc.auxing import AuxiliaryHandler
             if isinstance(auxiliary, AuxiliaryHandler):
                 auxiliary.registerRoutes(self.kvy, self.rvy.rtr)
 
-    def wind(self, tymth):
-        """
-        Inject new tymist.tymth as new ._tymth. Changes tymist.tyme base.
-        Updates winds .tymer .tymth"""
-        super(MailboxDirector, self).wind(tymth)
+    def opened(self):
+        # Services may be configured after construction but before start
+        self._registerAuxiliaryRoutes()
+        self.sweep()
 
-    def pollDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-
-        Usage:
-            add result of doify on this method to doers list"""
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        habs = list(self.hby.habs.values())
-        for hab in habs:
-            if hab.accepted:
+    def sweep(self):
+        """Add pollers for new identifiers and process escrows, again after .Period
+        seconds"""
+        for pre, hab in list(self.hby.habs.items()):
+            if pre not in self.prefixes and hab.accepted:
                 self.addPollers(hab)
-                _ = (yield self.tock)
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
-        while True:
-            pres = oset(self.hby.habs.keys())
-            if new := pres - self.prefixes:
-                for pre in new:
-                    hab = self.hby.habs[pre]
-                    if hab.accepted:
-                        self.addPollers(hab=hab)
-                        _ = (yield self.tock)
-
-            for msg in self.processPollIter():
-                self.ims.extend(msg)
-                _ = (yield self.tock)
-            _ = (yield self.tock)
+    def processEscrows(self):
+        """Process escrows of each processor"""
+        self.kvy.processEscrows()
+        self.rvy.processEscrowReply()
+        if self.exchanger is not None:
+            self.exchanger.processEscrow()
+        if self.tvy is not None:
+            self.tvy.processEscrows()
+        if self.verifier is not None:
+            self.verifier.processEscrows()
 
     def addPollers(self, hab):
         """ add mailbox pollers for every witness for this prefix identifier
@@ -633,223 +393,147 @@ class MailboxDirector(doing.DoDoer):
             hab (Hab): the Hab of the prefix"""
         for (_, erole, eid), end in hab.db.ends.getTopItemIter(keys=(hab.pre, Roles.mailbox)):
             if end.allowed:
-                poller = Poller(hab=hab, topics=self.topics, witness=eid,
-                                version=self.version, gvrsn=self.gvrsn, kind=self.kind)
-                self.pollers.append(poller)
-                self.extend([poller])
+                self.addPoller(hab, witness=eid)
 
         if self.witnesses:
-            wits = hab.kever.wits
-            for wit in wits:
-                poller = Poller(hab=hab, topics=self.topics, witness=wit,
-                                version=self.version, gvrsn=self.gvrsn, kind=self.kind)
-                self.pollers.append(poller)
-                self.extend([poller])
+            for wit in hab.kever.wits:
+                self.addPoller(hab, witness=wit)
 
         self.prefixes.add(hab.pre)
 
     def addPoller(self, hab, witness):
-        poller = Poller(hab=hab, topics=self.topics, witness=witness,
-                        version=self.version, gvrsn=self.gvrsn, kind=self.kind)
-        self.pollers.append(poller)
-        self.extend([poller])
-
-    def processPollIter(self):
-        """
-        Iterate through cues and yields one or more responses for each cue."""
-
-        mail = []
-        for poller in self.pollers:  # get responses from all behaviors
-            while poller.msgs:
-                msg = poller.msgs.popleft()
-                mail.append(msg)
-
-        while mail:  # iteratively process each response in responses
-            msg = mail.pop(0)
-            yield msg
-
-    def msgDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatibile generator method (doer dog) to process
-            incoming message stream of .kevery
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
+        """ add mailbox poller for one witness or mailbox, unless there is one. A
+        witness can be the mailbox too, and two pollers would get each message twice
 
         Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
+            hab (Hab): the Hab of the prefix
+            witness (str): qb64 of witness or mailbox"""
+        if (hab.pre, witness) in self.polled:
+            return
+        self.polled.add((hab.pre, witness))
+        self.spawn(Poller, hab=hab, topics=self.topics, witness=witness,
+                   received=self.me.received, version=self.version,
+                   gvrsn=self.gvrsn, kind=self.kind)
 
-        Usage:
-            add result of doify on this method to doers list
-
-        Returns:
-            generator: doifiable Doist compatible generator method"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        self._registerAuxiliaryRoutes()
-        done = yield from self.parser.parsator(local=True)  # process messages continuously
-        return done  # should nover get here except forced close
-
-    def escrowDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            .kevery escrows.
-
-        Doist Injected Attributes:
-            g.tock = tock  # default tock attributes
-            g.done = None  # default done state
-            g.opts
+    def received(self, msg, pre, witness, topic, idx):
+        """Message from Poller. Processes msg and records that it was, in one step
 
         Parameters:
-            tymth: injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: injected initial tock value
+            msg (bytes): KERI message with attachments
+            pre (str): qb64 of identifier whose mailbox it is
+            witness (str): qb64 of witness or mailbox that had msg
+            topic (str): of msg in the mailbox
+            idx (int): of msg in topic"""
+        self.times[topic] = nowUTC()
+        self.step(self._receive, msg, (pre, witness), topic, idx)
 
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.kvy.processEscrows()
-            self.rvy.processEscrowReply()
-            if self.exchanger is not None:
-                self.exchanger.processEscrow()
-            if self.tvy is not None:
-                self.tvy.processEscrows()
-            if self.verifier is not None:
-                self.verifier.processEscrows()
-
-            yield
-
-    @property
-    def times(self):
-        times = dict()
-        for poller in self.pollers:  # get responses from all pollers
-            times |= poller.times
-
-        return times
+    def _receive(self, msg, keys, topic, idx):
+        self.parser.parse(ims=bytearray(msg), local=True)
+        if (rec := self.hby.db.tops.get(keys)) is None:
+            rec = TopicsRecord(topics=dict())
+        rec.topics[topic] = idx
+        self.hby.db.tops.pin(keys, rec)
 
 
-class Poller(doing.DoDoer):
+def mailboxSource(hab, witness, msg, timeout):
+    """Returns EventSource of the messages in a mailbox
+
+    Parameters:
+        hab (Hab): environment to use to look up the URLs of witness
+        witness (str): qb64 of the witness or mailbox to ask
+        msg (bytes): signed mbx query
+        timeout (float): seconds without data after which the source ends"""
+    urls = (hab.fetchUrls(eid=witness, scheme=Schemes.https) or
+            hab.fetchUrls(eid=witness, scheme=Schemes.http))
+    if not urls:
+        raise MissingEntryError(f"unable to query witness {witness}, no http endpoint")
+    up = urlparse(urls[Schemes.https] if Schemes.https in urls else urls[Schemes.http])
+    client = SimpleNamespace(request=partial(EventSource, up.scheme, up.hostname, up.port,
+                                             timeout=timeout))
+    return createCESRRequest(msg, client, dest=witness)
+
+
+class Poller(Actor):
     """
     Polls remote SSE endpoint for event that are KERI messages to be processed"""
 
-    def __init__(self, hab, witness, topics, msgs=None, retry=1000, version=None, gvrsn=None, kind=None, **kwa):
+    Window = 30.0  # seconds after which to ask again
+
+    def __init__(self, hab, witness, topics, received, retry=1000, version=None, gvrsn=None, kind=None):
         """
-        Returns doist compatible doing.Doer that polls a witness for mailbox messages
-        as SSE events
+        Polls a witness for mailbox messages as SSE events
 
         Parameters:
-            hab:
-            witness:
-            topics:
-            msgs:"""
+            hab (Hab): whose mailbox to poll
+            witness (str): qb64 of witness or mailbox to poll
+            topics (list): to ask for
+            received (CallableProxy): called for each message with arguments as
+                MailboxDirector.received
+            retry (int): milliseconds between requests until remote sends its own.
+            version (Versionage|None): protocol version of query
+            gvrsn (Versionage|None): genus version of query
+            kind (str|None): serialization kind of query"""
+        super().__init__(db=hab.db)
         self.hab = hab
         self.pre = hab.pre
         self.witness = witness
         self.topics = topics
         self.retry = retry
-        self.version = version
-        self.gvrsn = version if gvrsn is None else gvrsn
-        self.kind = kind
-        self.msgs = None if msgs is not None else decking.Deck()
-        self.times = dict()
+        self._received = received
+        kwa = dict(version=version, gvrsn=version if gvrsn is None else gvrsn, kind=kind)
+        self._kwa = {key: val for key, val in kwa.items() if val is not None}
+        self._last = dict()  # index of last message by topic
 
-        doers = [doing.doify(self.eventDo)]
+    def opened(self):
+        if (witrec := self.hab.db.tops.get((self.pre, self.witness))) is not None:
+            self._last.update(witrec.topics)
+        self.me.poll.defer()
 
-        super(Poller, self).__init__(doers=doers, **kwa)
-
-    def eventDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        witrec = self.hab.db.tops.get((self.pre, self.witness))
-        if witrec is None:
-            witrec = TopicsRecord(topics=dict())
-
-        while self.retry > 0:
+    def poll(self):
+        """Ask for messages, pass on those that arrive within .Window seconds and
+        arrange to do so again"""
+        try:
+            source = self._source()
+        except MissingEntryError as e:
+            traceback.print_exception(e, file=sys.stderr)  # logging
+        else:
+            forget = self.onHalt(source.close)
+            cancel = clock.after(self.Window, source.close)
             try:
-                client, clientDoer = httpClient(self.hab, self.witness)
-            except MissingEntryError as e:
-                traceback.print_exception(e, file=sys.stderr)  # logging
-                yield self.tock
-                continue
+                for evt in source:
+                    self._event(evt)
+            finally:
+                cancel()
+                forget()
 
-            self.extend([clientDoer])
+        if self.retry > 0:
+            self.later(self.retry / 1000, self.poll)
 
-            topics = dict()
-            q = dict(pre=self.pre, topics=topics)
-            for topic in self.topics:
-                if topic in witrec.topics:
-                    topics[topic] = witrec.topics[topic] + 1
-                else:
-                    topics[topic] = 0
+    def _source(self):
+        """Returns EventSource of a query for messages after the last ones"""
+        topics = {topic: self._last[topic] + 1 if topic in self._last else 0
+                  for topic in self.topics}
+        hab = self.hab.mhab if isinstance(self.hab, GroupHab) else self.hab
+        msg = hab.query(pre=self.pre, src=self.witness, route="mbx",
+                        query=dict(pre=self.pre, topics=topics), **self._kwa)
+        return mailboxSource(self.hab, self.witness, msg, timeout=self.Window)
 
-            kwa = dict()
-            if self.version is not None:
-                kwa["version"] = self.version
-            if self.gvrsn is not None:
-                kwa["gvrsn"] = self.gvrsn
-            if self.kind is not None:
-                kwa["kind"] = self.kind
-            if isinstance(self.hab, GroupHab):
-                msg = self.hab.mhab.query(pre=self.pre, src=self.witness, route="mbx", query=q,
-                                          **kwa)
-            else:
-                msg = self.hab.query(pre=self.pre, src=self.witness, route="mbx", query=q, **kwa)
+    def _event(self, evt):
+        """Pass on message in one event"""
+        if "retry" in evt:
+            self.retry = evt["retry"]
+        if "id" not in evt or "data" not in evt or "name" not in evt:
+            if evt.keys() != {"retry"}:
+                logger.error(f"bad mailbox event: {evt}")
+            return
+        idx, msg, topic = evt["id"], evt["data"], evt["name"]
 
-            createCESRRequest(msg, client, dest=self.witness)
+        if not idx or not msg or not topic:
+            logger.error(f"bad mailbox event: {evt}")
+            return
 
-            while client.requests:
-                yield self.tock
-
-            created = nowUTC()
-            while True:
-
-                now = nowUTC()
-                if now - created > datetime.timedelta(seconds=30):
-                    self.remove([clientDoer])
-                    break
-
-                while client.events:
-                    evt = client.events.popleft()
-                    if "retry" in evt:
-                        self.retry = evt["retry"]
-                    if "id" not in evt or "data" not in evt or "name" not in evt:
-                        logger.error(f"bad mailbox event: {evt}")
-                        continue
-                    idx = evt["id"]
-                    msg = evt["data"]
-                    tpc = evt["name"]
-
-                    if not idx or not msg or not tpc:
-                        logger.error(f"bad mailbox event: {evt}")
-                        continue
-
-                    self.msgs.append(msg.encode("utf=8"))
-                    yield self.tock
-
-                    witrec.topics[tpc] = int(idx)
-                    self.times[tpc] = nowUTC()
-                    self.hab.db.tops.pin((self.pre, self.witness), witrec)
-
-                yield 0.25
-            yield self.retry / 1000
+        self._last[topic] = int(idx)
+        self._received.defer(msg.encode("utf-8"), self.pre, self.witness, topic, int(idx))
 
 
 class HttpEnd:
@@ -863,19 +547,32 @@ class HttpEnd:
     TimeoutQNF = 30
     TimeoutMBX = 5
 
-    def __init__(self, rxbs=None, mbx=None, qrycues=None):
+    def __init__(self, rxbs=None, mbx=None, qrycues=None, parser=None):
         """
         Create the KEL HTTP server from the Habitat with an optional Falcon App to
         register the routes with.
 
         Parameters
-             rxbs (bytearray): output queue of bytes for message processing
+             rxbs (bytearray): output queue of bytes for message processing. Not used
+                when there is a parser
              mbx (Mailboxer): Mailbox storage
-             qrycues (Deck): inbound qry response queues"""
+             qrycues (Deck): inbound qry response queues
+             parser (Parser): processes each message before the response is sent"""
         self.rxbs = rxbs if rxbs is not None else bytearray()
 
         self.mbx = mbx
-        self.qrycues = qrycues if qrycues is not None else decking.Deck()
+        self.qrycues = qrycues if qrycues is not None else Deck()
+        self.parser = parser
+
+    def accept(self, msg):
+        """Process message
+
+        Parameters:
+            msg (bytearray): message with attachments"""
+        if self.parser is not None:
+            self.parser.parse(ims=msg, local=True)
+        else:
+            self.rxbs.extend(msg)
 
     def on_post(self, req, rep):
         """
@@ -916,8 +613,7 @@ class HttpEnd:
         msg = bytearray(serder.raw)
         msg.extend(cr.attachments.encode("utf-8"))
 
-        self.rxbs.extend(msg)
-
+        self.accept(msg)
         if serder.proto in ("ACDC",):
             rep.set_header('Content-Type', "application/json")
             rep.status = falcon.HTTP_204
@@ -972,13 +668,16 @@ class HttpEnd:
         rep.set_header('Cache-Control', "no-cache")
         rep.set_header('connection', "close")
 
-        self.rxbs.extend(req.bounded_stream.read())
+        self.accept(bytearray(req.bounded_stream.read()))
 
         rep.set_header('Content-Type', "application/json")
         rep.status = falcon.HTTP_204
 
 
 class QryRpyMailboxIterable:
+    """Response stream for a mailbox query. Starts with the cue that the Kevery makes
+    once it accepts the query with .said"""
+    _access = threading.Lock()  # for cues, shared by all connections
 
     def __init__(self, cues, mbx, said, retry=5000):
         self.mbx = mbx
@@ -992,20 +691,27 @@ class QryRpyMailboxIterable:
 
     def __next__(self):
         if self.iter is None:
-            if self.cues:
-                cue = self.cues.pull()
-                serder = cue["serder"]
-                if serder.said == self.said:
-                    kin = cue["kin"]
-                    if kin == "stream":
-                        self.iter = iter(MailboxIterable(mbx=self.mbx, pre=cue["pre"], topics=cue["topics"],
-                                                         retry=self.retry))
-                else:
-                    self.cues.append(cue)
+            cue = self._take()
+            if cue is None:
+                time.sleep(0.05)  # in thread of connection
+            elif cue["kin"] == "stream":
+                self.iter = iter(MailboxIterable(mbx=self.mbx, pre=cue["pre"], topics=cue["topics"],
+                                                 retry=self.retry))
 
             return b''
 
         return next(self.iter)
+
+    def _take(self):
+        """Returns cue for the query with .said, if any yet. Leaves those for other
+        connections"""
+        with self._access:
+            for _ in range(len(self.cues)):
+                cue = self.cues.popleft()
+                if cue["serder"].said == self.said:
+                    return cue
+                self.cues.append(cue)
+        return None
 
 
 class MailboxIterable:
@@ -1022,7 +728,7 @@ class MailboxIterable:
         return self
 
     def __next__(self):
-        if self.end - self.start < self.TimeoutMBX:
+        if self.mbx.opened and self.end - self.start < self.TimeoutMBX:
             if self.start == self.end:
                 self.end = time.perf_counter()
                 return bytearray(f"retry: {self.retry}\n\n".encode("utf-8"))
@@ -1039,13 +745,17 @@ class MailboxIterable:
                     self.start = time.perf_counter()
 
                 self.topics[topic] = idx
+
+            if not data:  # let connection's thread rest until there may be more
+                self.mbx.rest(Poll)
+
             self.end = time.perf_counter()
             return data
 
         raise StopIteration
 
 
-class ReceiptEnd(doing.DoDoer):
+class ReceiptEnd:
     """ Endpoint class for Witnessing receipting functionality
 
      Most times a witness will be able to return its receipt for an event inband.  This API
@@ -1053,18 +763,18 @@ class ReceiptEnd(doing.DoDoer):
      will return a 202 and also provides a generic GET API for retrieving a receipt for any
      event."""
 
-    def __init__(self, hab, inbound=None, outbound=None, aids=None, version=None):
+    def __init__(self, hab, aids=None, version=None):
+        """
+        Parameters:
+            hab (Hab): of the witness
+            aids (list|None): prefixes of controllers to witness for. None means any
+            version (Versionage|None): protocol version of receipts"""
         self.hab = hab
-        self.inbound = inbound if inbound is not None else decking.Deck()
-        self.outbound = outbound if outbound is not None else decking.Deck()
         self.aids = aids
-        self.receipts = set()
         self.version = version if version is not None else self.hab.psr.version
         self.psr = parsing.Parser(framed=True,
                                   kvy=self.hab.kvy,
                                   version=self.version)
-
-        super(ReceiptEnd, self).__init__(doers=[doing.doify(self.interceptDo)])
 
     def on_post(self, req, rep):
         """  Receipt POST endpoint handler
@@ -1165,38 +875,6 @@ class ReceiptEnd(doing.DoDoer):
         rep.set_header('Content-Type', CESR_CONTENT_TYPE)
         rep.status = falcon.HTTP_200
         rep.data = bytes(rct)
-
-    def interceptDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            Kevery and Tevery cues deque
-
-        Usage:
-            add result of doify on this method to doers list"""
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.inbound:  # iteratively process each cue in cues
-                cue = self.inbound.popleft()
-                cueKin = cue["kin"]  # type or kind of cue
-
-                if cueKin in ("receipt",):  # cue to receipt a received event from other pre
-                    serder = cue["serder"]  # Serder of received event for other pre
-                    if serder.saidb in self.receipts:
-                        self.receipts.remove(serder.saidb)
-                    else:
-                        self.outbound.append(cue)
-
-                else:
-                    self.outbound.append(cue)
-
-                yield self.tock
-
-            yield self.tock
-
 
 class QueryEnd:
     """ Endpoint class for quering witness for KELs and TELs using HTTP GET"""

@@ -5,8 +5,7 @@ keri.kli.commands.migrate.run module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ....kering import DatabaseError
 
@@ -23,8 +22,7 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    migrator = MigrateDoer(args)
-    return [migrator]
+    migrate(args)
 
 
 parser = argparse.ArgumentParser(description='Migrates a database and keystore', 
@@ -33,25 +31,21 @@ parser.set_defaults(handler=handler)
 parser.add_argument('--temp', '-t', help='create a temporary keystore, used for testing', default=False)
 
 
-class MigrateDoer(doing.Doer):
+def migrate(args):
+    """ Migrate the database of a keystore """
+    db = Baser(name=args.name,
+               base=args.base,
+               temp=args.temp,
+               reopen=False)
 
-    def __init__(self, args):
-        self.args = args
-        super(MigrateDoer, self).__init__()
+    try:
+        db.reopen()
+    except DatabaseError:
+        pass
 
-    def recur(self, tyme):
-        db = Baser(name=self.args.name,
-                   base=self.args.base,
-                   temp=self.args.temp,
-                   reopen=False)
-
-        try:
-            db.reopen()
-        except DatabaseError:
-            pass
-
-        print(f"Migrating {self.args.name}...")
+    try:
+        print(f"Migrating {args.name}...")
         db.migrate()
-        print(f"Finished migrating {self.args.name}")
-
-        return True
+        print(f"Finished migrating {args.name}")
+    finally:
+        db.close()

@@ -5,14 +5,14 @@ keri.kli.commands.oobi module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby, parseVersion
+from ...common import Parsery, setupHby, parseVersion, closing
 
-from ....app import HaberyDoer, Authenticator, Oobiery
+from ....app import Authenticator, Oobiery
 from ....help import helping
 from ....recording import OobiRecord
+from ....acting import Sweeper
 
 logger = ogler.getLogger()
 
@@ -29,82 +29,44 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def resolve(args):
-    """ command line method for resolving oobies
+    """ Command line handler for resolving an OOBI
 
     Parameters:
         args(Namespace): parse args namespace object
 
     """
-    name = args.name
-    base = args.base
-    bran = args.bran
-    oobi = args.oobi
-    oobiAlias = args.oobiAlias
-    force = args.force
-    version = args.version
-
-    icpDoer = OobiDoer(name=name, oobi=oobi, bran=bran, base=base, oobiAlias=oobiAlias,
-                       force=force, version=version)
-
-    doers = [icpDoer]
-    return doers
+    resolveOobi(name=args.name, oobi=args.oobi, bran=args.bran, base=args.base,
+                oobiAlias=args.oobiAlias, force=args.force, version=args.version)
 
 
-class OobiDoer(doing.DoDoer):
-    """ DoDoer for loading oobis and waiting for the results """
+def resolveOobi(name, oobi, oobiAlias, force=False, bran=None, base=None, version=None):
+    """ Resolve an OOBI and wait until that is done
 
-    def __init__(self, name, oobi, oobiAlias, force=False, bran=None, base=None, version=None):
-
-        self.processed = 0
-        self.oobi = oobi
-        self.force = force
-        self.hby = setupHby(name=name, base=base, bran=bran, version=version)
-        self.hbyDoer = HaberyDoer(habery=self.hby)
-
+    Parameters:
+        name (str): name of the keystore
+        oobi (str): URL to resolve
+        oobiAlias (str|None): alias for the identifier of the OOBI
+        force (bool): True means resolve again when already resolved
+        bran (str): passcode of the keystore
+        base (str): optional prefix to file location of the keystore
+        version (Versionage|None): protocol version of messages
+    """
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
         obr = OobiRecord(date=helping.nowIso8601())
         if oobiAlias is not None:
             obr.oobialias = oobiAlias
 
-        self.hby.db.oobis.put(keys=(oobi,), val=obr)
+        hby.db.oobis.put(keys=(oobi,), val=obr)
 
-        self.obi = Oobiery(hby=self.hby, version=version)
-        self.authn = Authenticator(hby=self.hby)
-        doers = [self.hbyDoer, doing.doify(self.waitDo)]
+        if force:  # if --force specified, remove previous record of OOBI resolution
+            hby.db.roobi.rem(keys=(oobi,))
 
-        super(OobiDoer, self).__init__(doers=doers)
+        Oobiery.start(hby=hby, version=version)
+        Authenticator.start(hby=hby)
 
-    def waitDo(self, tymth, tock=0.0, **kwa):
-        """ Waits for oobis to load
+        obr = hby.until(lambda: hby.db.roobi.get(keys=(oobi,)))
+        if force:
+            Sweeper.start(hby.kvy, db=hby.db, period=0.25)
+            hby.until(lambda: obr.cid in hby.kevers)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method for loading oobis using
-        the Oobiery
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.force:  # if --force specified, remove previous record of OOBI resolution
-            self.hby.db.roobi.rem(keys=(self.oobi,))
-
-        self.extend(self.obi.doers)
-        self.extend(self.authn.doers)
-
-        while not self.obi.hby.db.roobi.get(keys=(self.oobi,)):
-            yield 0.25
-
-        obr = self.obi.hby.db.roobi.get(keys=(self.oobi,))
-        if self.force:
-            while obr.cid not in self.hby.kevers:
-                self.hby.kvy.processEscrows()
-                yield 0.25
-
-        print(self.oobi, obr.state)
-
-        self.remove([self.hbyDoer, *self.obi.doers, *self.authn.doers])
+        print(oobi, obr.state)

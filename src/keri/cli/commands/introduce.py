@@ -5,12 +5,10 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-
-from ..common import Parsery, setupHby
+from ..common import Parsery, contactPrefix, delivered, existingHab
 
 from ...core import SerderKERI
-from ...app import HaberyDoer, Organizer, Poster
+from ...app import Organizer, Poster
 
 
 parser = argparse.ArgumentParser(description='Send an rpy /introduce message to recipient with OOBI',
@@ -23,114 +21,54 @@ parser.add_argument("--role", "-r", help="role of oobi to send", required=True)
 
 
 def introduce(args):
+    """ Command line handler for sending an OOBI of one identifier to another """
+    sendIntroduction(name=args.name, base=args.base, alias=args.alias, bran=args.bran,
+                     introducee=args.introducee, recipient=args.recipient, role=args.role)
+
+
+def sendIntroduction(name, base, bran, alias, introducee, recipient, role):
+    """ Send an introduction with the OOBI of introducee to recipient
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        alias (str): of the local identifier that sends
+        introducee (str): local or contact alias, or qb64 identifier prefix, to introduce
+        recipient (str): contact alias or qb64 identifier prefix to introduce to
+        role (str): of the OOBI to send
     """
-    Performs a rotation of the identifier of the environment represented by the provided name parameter
+    with existingHab(name=name, alias=alias, base=base, bran=bran) as (hby, hab):
+        postman = Poster.start(hby=hby).proxy()
 
-        args (parseargs):  Command line argument
+        recp = contactPrefix(hby, recipient)
 
-    """
-    name = args.name
-    alias = args.alias
-    base = args.base
-    bran = args.bran
-    introducee = args.introducee
-    recipient = args.recipient
-    role = args.role
-
-    ixnDoer = IntroduceDoer(name=name, base=base, alias=alias, bran=bran, introducee=introducee, recipient=recipient,
-                            role=role,)
-
-    return [ixnDoer]
-
-
-class IntroduceDoer(doing.DoDoer):
-    """
-
-       DoDoer that launches Doers needed to introduce one controller of an AID to another
-
-    """
-
-    def __init__(self, name, base, bran, alias, introducee, recipient, role):
-        """
-        Returns DoDoer with all registered Doers needed to perform an introduction.
-
-        Parameters:
-            name is human readable str of identifier
-       """
-
-        self.alias = alias
-        self.introducee = introducee
-        self.recipient = recipient
-        self.role = role
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.org = Organizer(hby=self.hby)
-        self.postman = Poster(hby=self.hby)
-        doers = [self.hbyDoer, self.postman, doing.doify(self.introduceDo)]
-
-        super(IntroduceDoer, self).__init__(doers=doers)
-
-    def introduceDo(self, tymth, tock=0.0, **opts):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-        Usage:
-            add result of doify on this method to doers list
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.habByName(name=self.alias)
-
-        if self.recipient in self.hby.kevers:
-            recp = self.recipient
+        if (ihab := hby.habByName(introducee)) is not None:
+            pre = ihab.pre
+        elif introducee in hby.habs or introducee in hby.kevers:
+            pre = introducee
         else:
-            recp = self.org.findExact("alias", self.recipient)
-            if len(recp) == 0:
-                raise ValueError(f"no contact found with alias {self.recipient!r}")
-            if len(recp) > 1:
-                raise ValueError(f"multiple contacts match alias {self.recipient!r}, use prefix instead")
-            recp = recp[0]['id']
-
-        if (ihab := self.hby.habByName(self.introducee)) is not None:
-            introducee = ihab.pre
-        elif self.introducee in self.hby.habs:
-            introducee = self.introducee
-        elif self.introducee in self.hby.kevers:
-            introducee = self.introducee
-        else:
-            results = self.org.findExact("alias", self.introducee)
-            if len(results) == 1:
-                introducee = results[0]['id']
-            else:
-                raise ValueError(f"invalid introducee {self.introducee}")
+            results = Organizer(hby=hby).findExact("alias", introducee)
+            if len(results) != 1:
+                raise ValueError(f"invalid introducee {introducee}")
+            pre = results[0]['id']
 
         oobi = None
-        for (key,), obr in self.hby.db.roobi.getTopItemIter():
-            if obr.cid == introducee and obr.role == self.role:
+        for (key,), obr in hby.db.roobi.getTopItemIter():
+            if obr.cid == pre and obr.role == role:
                 oobi = key
 
         if oobi is None:
-            raise ValueError(f"Unable to find OOBI with role {self.role} for {introducee}")
+            raise ValueError(f"Unable to find OOBI with role {role} for {pre}")
 
         msg = hab.reply(route="/introduce", data=dict(
             cid=hab.pre,
             oobi=oobi
         ))
-
         serder = SerderKERI(raw=msg)
         atc = msg[serder.size:]
-        self.postman.send(src=hab.pre, dest=recp, topic="credential", serder=serder,
-                          attachment=atc)
 
-        while not len(self.postman.cues) == 1:
-            yield self.tock
+        delivered(postman.send(src=hab.pre, dest=recp, topic="credential", serder=serder,
+                               attachment=atc))
 
-        print(f"Introduction with OOBI {oobi} sent for {self.introducee} sent to {self.recipient}")
-
-        toRemove = [self.hbyDoer, self.postman]
-        self.remove(toRemove)
-
-        return
+        print(f"Introduction with OOBI {oobi} sent for {introducee} sent to {recipient}")

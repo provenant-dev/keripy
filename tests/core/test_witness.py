@@ -6,7 +6,7 @@ tests delegation primaily from keri.core.eventing
 import os
 from functools import partial
 
-from hio.help import ogler
+from keri.help import ogler
 
 from keri.core import (Salter, Kevery, Parser, SerderKERI,
                        Number, NumDex, receipt, messagize)

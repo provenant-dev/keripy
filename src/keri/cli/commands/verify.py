@@ -5,8 +5,6 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from ..common import Parsery, existingHby
 
 from ...kering import ConfigurationError, ValidationError
@@ -28,17 +26,13 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    kwa = dict(args=args)
-    return [doing.doify(verify, **kwa)]
+    verify(args)
 
 
-def verify(tymth, tock=0.0, **opts):
+def verify(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
-
     name = args.name
     base = args.base
     bran = args.bran

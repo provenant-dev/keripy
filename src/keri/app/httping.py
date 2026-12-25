@@ -5,19 +5,21 @@ keri.peer.httping module
 """
 import datetime
 import json
+from collections import deque
 from dataclasses import dataclass
+from http.client import HTTPException
 from urllib import parse
 
 import falcon
-from hio.base import doing
-from hio.core import http
-from hio.help import Hict, ogler
+from ..help import Hict, ogler
 
 from ..kering import (ShortageError, ExtractionError,
                       ColdStartError, sniff, Colds)
 from ..core import SerderKERI
 from ..end import designature
 from ..help import nowUTC
+from ..acting import halt
+from .clienting import HttpClient
 
 
 logger = ogler.getLogger()
@@ -114,14 +116,17 @@ def parseCesrHttpRequest(req):
 
 def createCESRRequest(msg, client, dest, path=None):
     """
-    Turns a KERI message into a CESR http request against the provided hio http Client
+    Turns a KERI message into a CESR http request against the provided HttpClient
 
     Parameters
        msg:  KERI message parsable as Serder.raw
        dest (str): qb64 identifier prefix of destination controller
-       client: hio http Client that will send the message as a CESR request
+       client: HttpClient or proxy of one that will send the message as a CESR request
        path (str): path to post to
 
+    Returns
+       what client.request returned, so a future of the Response when client is
+            a proxy
     """
     path = path if path is not None else "/"
 
@@ -143,7 +148,7 @@ def createCESRRequest(msg, client, dest, path=None):
         (CESR_DESTINATION_HEADER, dest)
     ])
 
-    client.request(
+    return client.request(
         method="POST",
         path=path,
         headers=headers,
@@ -153,20 +158,21 @@ def createCESRRequest(msg, client, dest, path=None):
 
 def streamCESRRequests(client, ims, dest, path=None, headers=None):
     """
-    Turns a stream of KERI messages into CESR http requests against the provided hio http Client
+    Turns a stream of KERI messages into CESR http requests against the provided HttpClient
 
     Parameters
-       client (Client): hio http Client that will send the message as a CESR request
+       client (Client): HttpClient or proxy of one that will send the message as a CESR request
        ims (bytearray):  stream of KERI messages parsable as Serder.raw
        dest (str): qb64 identifier prefix of destination controller
        path (str): path to post to
 
     Returns
-       int: Number of individual requests posted
+       list: what client.request returned for each request posted, so futures
+            of the Responses when client is a proxy
 
     """
     path = path if path is not None else "/"
-    path = parse.urljoin(client.requester.path, path)
+    path = parse.urljoin("/", path)
 
     cold = sniff(ims)  # check for spurious counters at front of stream
     if cold in (Colds.txt, Colds.bny):  # not message error out to flush stream
@@ -175,7 +181,7 @@ def streamCESRRequests(client, ims, dest, path=None, headers=None):
                                     "".format(cold))
 
     # Otherwise its a message cold start
-    cnt = 0
+    reps = []
     while ims:  # extract and deserialize message from ims
         try:
             serder = SerderKERI(raw=ims)
@@ -200,126 +206,99 @@ def streamCESRRequests(client, ims, dest, path=None, headers=None):
         ]))
         heads.update(headers)
 
-        client.request(
+        reps.append(client.request(
             method="POST",
             path=path,
             headers=heads,
             body=body
-        )
-        cnt += 1
+        ))
 
-    return cnt
+    return reps
 
 
-class Clienter(doing.DoDoer):
-    """
-    Clienter is a DoDoer that manages hio HTTP clients using a ClientDoer for each HTTP request.
-    It executes HTTP requests using a HIO HTTP Client run by a ClientDoer. Once a request has
-    received a response then the corresponding Doer is removed from this Clienter.
+class Inquiry:
+    """One HTTP request made with a Clienter and, once it arrives, its response
 
-    Doers:
-        - clientDo: Periodically checks for stale clients and removes them if they have not received a response
-          within the specified timeout period.
-    """
-
-    TimeoutClient = 300  # seconds to wait for response before removing client, default is 5 minutes
+    Attributes:
+        responses (deque): holds the Response once it arrives
+        client (ActorRef|None): of the actor that makes the request"""
 
     def __init__(self):
-        """Initialize clienter with an empty list of client tuples.
+        self.responses = deque()
+        self.client = None
 
-        Attributes:
-            clients (list[tuple]): Active client tuples, each containing a
-                ``ClientDoer`` instance, an hio HTTP ``Client`` instance,
-                and a ``datetime`` timestamp.
-            doers (list): Doers managed by this Clienter, initialized with clientDo.
-        """
-        self.clients = []
-        doers = [doing.doify(self.clientDo)]
-        super(Clienter, self).__init__(doers=doers)
 
-    def request(self, method, url, body=None, headers=None):
-        """
-        Perform an HTTP request using a hio http Client and ClientDoer and returns the Client.
+class _Inquirer(HttpClient):
+    """Makes one request, delivers its response to an Inquiry and stops"""
+
+    def inquire(self, inquiry, notify, **kwa):
+        try:
+            inquiry.responses.append(self.request(**kwa))
+            if notify is not None:
+                notify.defer()
+        except (HTTPException, OSError, ValueError) as ex:
+            logger.error("HTTP request to %s failed: %s", self.hostname, ex)
+        finally:
+            self.stop()
+
+
+class Clienter:
+    """Makes HTTP requests that do not wait for one another. Each has its own
+    short lived actor.
+
+    Attributes:
+        inquiries (list): (Inquiry, datetime) of requests not yet removed"""
+
+    TimeoutClient = 300  # seconds to keep a request before removing it, default is 5 minutes
+
+    def __init__(self):
+        self.inquiries = []
+
+    def request(self, method, url, body=None, headers=None, notify=None):
+        """Make request without waiting for the response.
 
         Parameters:
-            method (str): HTTP method to use (e.g., "GET", "POST")
-            url (str): URL to send the request to
-            body (str or bytes, optional): Body of the request, defaults to None
-            headers (dict, optional): Headers to include in the request, defaults to None
+            method (str): HTTP method
+            url (str): of the request
+            body (str|bytes|None): of the request
+            headers (Mapping|None): of the request
+            notify (CallableProxy|None): actor method called without arguments
+                once the response is in
 
         Returns:
-            http.clienting.Client: The hio HTTP Client used for the request, or None if an error occurs.
-        """
+            Inquiry: whose .responses gets the response. None when there can be no
+                connection such as for an unknown host"""
         purl = parse.urlparse(url)
-
+        inquiry = Inquiry()
         try:
-            client = http.clienting.Client(scheme=purl.scheme,
-                                           hostname=purl.hostname,
-                                           port=purl.port,
-                                           portOptional=True)
+            inquiry.client = _Inquirer.start(scheme=purl.scheme,
+                                             hostname=purl.hostname,
+                                             port=purl.port)
         except Exception as e:
             print(f"error establishing client connection={e}")
             return None
 
-        if hasattr(body, "encode"):
-            body = body.encode("utf-8")
+        self.prune()
+        self.inquiries.append((inquiry, nowUTC()))
+        inquiry.client.proxy().inquire.defer(inquiry, notify, method=method,
+                path=f"{purl.path or '/'}{'?' + purl.query if purl.query else ''}",
+                headers=headers, body=body)
+        return inquiry
 
-        client.request(
-            method=method,
-            path=f"{purl.path}?{purl.query}",
-            qargs=None,
-            headers=headers,
-            body=body
-        )
+    def remove(self, inquiry):
+        """Drop inquiry and break off its request if still under way"""
+        self.inquiries = [(i, dt) for (i, dt) in self.inquiries if i is not inquiry]
+        if inquiry.client is not None:
+            halt(inquiry.client, block=False)
 
-        clientDoer = http.clienting.ClientDoer(client=client)
-        self.extend([clientDoer])
-        self.clients.append((client, clientDoer, nowUTC()))
+    def prune(self):
+        """Remove requests that are older than .TimeoutClient"""
+        now = nowUTC()
+        for inquiry, dt in list(self.inquiries):
+            if (now - dt) > datetime.timedelta(seconds=self.TimeoutClient):
+                self.remove(inquiry)
 
-        return client
-
-    def remove(self, client):
-        """
-        Find a client tuple by hio HTTP Client and remove it and its Doer from the Clienter.
-
-        Parameters:
-            client (http.clienting.Client): The hio HTTP Client to remove from the Clienter.
-        """
-        doers = [(c, d, dt) for (c, d, dt) in self.clients if c == client]
-        if len(doers) == 0:
-            return
-
-        tup = doers[0]
-        self.clients.remove(doers[0])
-        (_, doer, _) = tup
-        super(Clienter, self).remove([doer])
-
-    def clientDo(self, tymth, tock=0.0, **kwa):
-        """ Periodically prune stale clients
-
-        Process existing clients and prune any that have receieved a response longer than timeout
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        """
-        self.wind(tymth)
-        self.tock = tock
-        yield self.tock
-
-        while True:
-            toRemove = []
-            for (client, doer, dt) in self.clients:
-                if client.responses:
-                    now = nowUTC()
-                    if (now - dt) > datetime.timedelta(seconds=self.TimeoutClient):
-                        toRemove.append(client)
-
-                yield self.tock
-
-            for client in toRemove:
-                self.remove(client)
-
-            yield self.tock
+    def close(self):
+        """Break off all requests"""
+        for inquiry, _ in list(self.inquiries):
+            self.remove(inquiry)

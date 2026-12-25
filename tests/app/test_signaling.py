@@ -4,15 +4,15 @@ tests.app.test_multisig module
 
 """
 import datetime
-import time
 
 import falcon
 from falcon import testing
-from hio.base import doing, tyming
 
 from keri.app import Signal, Signaler, SignalIterable, signal
 from keri.app.signaling import loadEnds
 from keri.help import helping
+
+from tests.crewing import crewing
 
 
 def test_signal():
@@ -49,56 +49,44 @@ def test_signal():
 
 
 def test_signaler():
-    signaler = Signaler()
+    with crewing() as crew:
+        signaler = crew.start(Signaler)
 
-    assert signaler.signals is not None
+        def signals():
+            return list(crew.get(signaler.signals))
 
-    signaler.push(attrs=dict(a=1, b=2), topic="/delegation")
-    assert len(signaler.signals) == 1
+        assert signals() == []
 
-    sig = signaler.signals.popleft()
-    assert sig.attrs == dict(a=1, b=2)
-    assert sig.dt is not None
-    assert sig.rid is not None
-    assert sig.ckey is None
-    assert sig.topic == "/delegation"
+        crew.get(signaler.push(attrs=dict(a=1, b=2), topic="/delegation"))
+        sig, = signals()
+        assert sig.attrs == dict(a=1, b=2)
+        assert sig.dt is not None
+        assert sig.rid is not None
+        assert sig.ckey is None
+        assert sig.topic == "/delegation"
 
-    signaler.push(attrs=dict(a=1), topic="/m")
-    signaler.push(attrs=dict(a=2), topic="/m", ckey="abc")
-    signaler.push(attrs=dict(a=3), topic="/m")
-    signaler.push(attrs=dict(a=4), topic="/m", ckey="abc")
+    with crewing() as crew:
+        signaler = crew.start(Signaler)
+        crew.get(signaler.push(attrs=dict(a=1), topic="/m"))
+        crew.get(signaler.push(attrs=dict(a=2), topic="/m", ckey="abc"))
+        crew.get(signaler.push(attrs=dict(a=3), topic="/m"))
+        crew.get(signaler.push(attrs=dict(a=4), topic="/m", ckey="abc"))
 
-    assert len(signaler.signals) == 3
+        # a later signal takes the place of the one with the same collapse key
+        assert [sig.attrs for sig in signals()] == [dict(a=1), dict(a=4), dict(a=3)]
 
-    assert signaler.signals[0].attrs == dict(a=1)
-    assert signaler.signals[1].attrs == dict(a=4)
-    assert signaler.signals[2].attrs == dict(a=3)
+    with crewing() as crew:
+        signaler = crew.start(Signaler)
+        crew.get(signaler.push(attrs=dict(a=1), topic="/m"))
+        crew.get(signaler.push(attrs=dict(a=2), topic="/m", ckey="abc"))
+        crew.get(signaler.push(attrs=dict(a=3), topic="/m"))
+        crew.get(signaler.expire())
+        assert len(signals()) == 3  # all are recent
 
-    signaler.signals.clear()
-    assert len(signaler.signals) == 0
-
-    signaler.push(attrs=dict(a=1), topic="/m")
-    signaler.push(attrs=dict(a=2), topic="/m", ckey="abc")
-    signaler.push(attrs=dict(a=3), topic="/m")
-    now = helping.nowUTC() - datetime.timedelta(minutes=11)
-    signaler.push(attrs=dict(a=4), topic="/m", ckey="abc", dt=now)
-
-    assert len(signaler.signals) == 3
-
-    limit = 0.5
-    tock = 0.025
-    doist = doing.Doist(tock=tock, limit=limit, doers=[signaler])
-    doist.enter()
-
-    tymer = tyming.Tymer(tymth=doist.tymen(), duration=doist.limit)
-
-    while not tymer.expired:
-        doist.recur()
-        time.sleep(doist.tock)
-
-    assert doist.limit == limit
-
-    assert len(signaler.signals) == 2
+        old = helping.nowUTC() - datetime.timedelta(minutes=11)
+        crew.get(signaler.push(attrs=dict(a=4), topic="/m", ckey="abc", dt=old))
+        crew.get(signaler.expire())  # reply comes after one full pass
+        assert [sig.attrs for sig in signals()] == [dict(a=1), dict(a=3)]
 
 
 def test_signal_ends():

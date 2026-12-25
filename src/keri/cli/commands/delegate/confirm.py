@@ -5,23 +5,20 @@ keri.kli.commands.delegate module
 
 """
 import argparse
+import time
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
+from ...common import setupHby, Parsery, parseVersion, closing, flush, propose, witnessCodes
 
-from ...common import setupHby, Parsery, parseVersion
-
-from ....app import (GroupHab, HaberyDoer, MailboxDirector,
-                     WitnessInquisitor, WitnessReceiptor,
-                     Counselor, Multiplexor, Notifier,
-                     Poster, grouping, delegating)
+from ....app import (GroupHab, MailboxDirector, WitnessInquisitor, WitnessReceiptor,
+                     Counselor, Multiplexor, Notifier, Poster, grouping, delegating)
 from ....kering import Ilks, Kinds, Vrsn_1_0
 
-from ....core import Number, Diger, Saider, Prefixer, SerderKERI, NumDex, Parser
-from ....help import helping
+from ....core import Number, Diger, Saider, Prefixer, SerderKERI, NumDex
 from ....peer import Exchanger
+from ....acting import Poll
 
 
 logger = ogler.getLogger()
@@ -44,62 +41,53 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def confirm(args):
-    """
+    """ Command line handler for approving the event of a delegated identifier
 
     Parameters:
         args(Namespace): parsed arguements namespace object
 
     """
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    interact = args.interact
-    auto = args.auto
-    authenticate = args.authenticate
-    codes = args.code
-    codeTime = args.code_time
-    version = args.version
-
-    confirmDoer = ConfirmDoer(name=name, base=base, alias=alias, bran=bran, interact=interact, auto=auto,
-                              authenticate=authenticate, codes=codes, codeTime=codeTime, version=version)
-
-    doers = [confirmDoer]
-    return doers
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran,
+                          version=args.version)) as hby:
+        Confirmer(hby, interact=args.interact, auto=args.auto, authenticate=args.authenticate,
+                  codes=args.code, codeTime=args.code_time, version=args.version).confirm()
 
 
-class ConfirmDoer(doing.DoDoer):
-    def __init__(self, name, base, alias, bran, interact=False, auto=False, authenticate=False, codes=None,
+class Confirmer:
+    """ Waits for the event of a delegated identifier and anchors it when approved """
+
+    def __init__(self, hby, interact=False, auto=False, authenticate=False, codes=None,
                  codeTime=None, version=None):
-        self.version = version
-        hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.witq = WitnessInquisitor(hby=hby)
-        self.postman = Poster(hby=hby, version=self.version, kind=Kinds.json)
-        self.counselor = Counselor(hby=hby, version=self.version, kind=Kinds.json)
-        self.notifier = Notifier(hby=hby)
-        self.mux = Multiplexor(hby=hby, notifier=self.notifier)
-        self.authenticate = authenticate
-        self.codes = codes if codes is not None else []
-        self.codeTime = codeTime
+        """ Start the actors that take part
 
-        exc = Exchanger(hby=hby, handlers=[])
-        delegating.loadHandlers(hby=hby, exc=exc, notifier=self.notifier)
-        grouping.loadHandlers(exc=exc, mux=self.mux)
-
-        self.eventKwargs = dict(version=self.version, gvrsn=self.version) if self.version is not None else {}
-        kwa = dict(version=self.version, gvrsn=self.version, kind=Kinds.json) if self.version is not None else dict(kind=Kinds.json)
-        self.mbx = MailboxDirector(hby=hby, topics=['/receipt', '/multisig', '/replay', '/delegate'],
-                                               exc=exc, **kwa)
-        doers = [self.hbyDoer, self.witq, self.postman, self.counselor, self.mbx]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.confirmDo)])
-
-        self.alias = alias
+        Parameters:
+            hby (Habery): with the delegator
+            interact (bool): True means anchor in an interaction instead of a rotation event
+            auto (bool): True means approve without asking
+            authenticate (bool): True means send an authentication code to each witness
+            codes (list|None): codes of the form witness:code. Asks for those of others
+            codeTime (str|None): ISO 8601 datetime of codes. None means now
+            version (Versionage|None): protocol version of messages
+        """
         self.hby = hby
         self.interact = interact
         self.auto = auto
-        super(ConfirmDoer, self).__init__(doers=doers)
+        self.authenticate = authenticate
+        self.codes = codes if codes is not None else []
+        self.codeTime = codeTime
+        self.eventKwargs = dict(version=version, gvrsn=version) if version is not None else {}
+        self.queryKwargs = dict(self.eventKwargs, kind=Kinds.json) if version is not None else {}
+
+        self.witq = WitnessInquisitor.start(hby=hby).proxy()
+        self.postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
+        self.counselor = Counselor.start(hby=hby, version=version, kind=Kinds.json).proxy()
+        notifier = Notifier(hby=hby)
+        self.mux = Multiplexor(hby=hby, notifier=notifier)
+        exc = Exchanger(hby=hby, handlers=[])
+        delegating.loadHandlers(hby=hby, exc=exc, notifier=notifier)
+        grouping.loadHandlers(exc=exc, mux=self.mux)
+        MailboxDirector.start(hby=hby, topics=['/receipt', '/multisig', '/replay', '/delegate'],
+                              exc=exc, **dict(self.eventKwargs, kind=Kinds.json))
 
     def _addAuthorizerSeal(self, pre, edig, anchorSn, anchorSaid):
         """Save the authorizer (delegator) event seal of the anchoring IXN event for an approved delegation."""
@@ -122,170 +110,153 @@ class ConfirmDoer(doing.DoDoer):
         self.hby.kvy.processEvent(serder=eserder, sigers=sigers, wigers=wigers, delsner=sner,
                                       delsger=saider, local=True)
 
-    def confirmDo(self, tymth, tock=0.0, **kwa):
-        """
+    def confirm(self):
+        """ Wait until an event has been approved, anchored and committed """
+        while True:
+            for pre, sn, edig in self.hby.until(self.escrowed):
+                if self.consider(pre, sn, edig):
+                    return
+            time.sleep(Poll)
+
+    def consider(self, pre, sn, edig):
+        """ Ask to approve one escrowed event and if so anchor it
+
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+            pre (str): qb64 identifier prefix of the delegate
+            sn (int): sequence number of the event
+            edig (str): qb64 digest of the event
 
         Returns:
-            doifiable Doist compatible generator method
+            bool: True when the event has been committed
         """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-        kwa = dict(version=self.version, gvrsn=self.version, kind=Kinds.json) if self.version is not None else {}
+        if (eserder := self.hby.db.evts.get(keys=(pre, edig))) is None:
+            return False
 
-        while True:
-            esc = self.escrowed()
-            for pre, sn, edig in esc:
-                if (eserder := self.hby.db.evts.get(keys=(pre, edig))) is None:
-                    continue
+        ilk = eserder.sad["t"]
+        if ilk in (Ilks.dip,):
+            typ = "inception"
+            delpre = eserder.sad["di"]
 
-                ilk = eserder.sad["t"]
-                if ilk in (Ilks.dip,):
-                    typ = "inception"
-                    delpre = eserder.sad["di"]
+        elif ilk in (Ilks.drt,):
+            typ = "rotation"
+            delpre = self.hby.kevers[eserder.pre].delpre
 
-                elif ilk in (Ilks.drt,):
-                    typ = "rotation"
-                    dkever = self.hby.kevers[eserder.pre]
-                    delpre = dkever.delpre
+        else:
+            return False
 
-                else:
-                    continue
+        if delpre not in self.hby.prefixes:
+            return False
 
-                if delpre in self.hby.prefixes:
-                    hab = self.hby.habs[delpre]
+        hab = self.hby.habs[delpre]
 
-                    if self.auto:
-                        approve = True
-                    else:
-                        yn = input(f"Delegation {typ} request from {eserder.pre}.\nAccept [Y|n]? ")
-                        approve = yn in ('', 'y', 'Y')
+        if self.auto:
+            approve = True
+        else:
+            yn = input(f"Delegation {typ} request from {eserder.pre}.\nAccept [Y|n]? ")
+            approve = yn in ('', 'y', 'Y')
 
-                    if not approve:
-                        continue
+        if not approve:
+            return False
 
-                    if isinstance(hab, GroupHab):
-                        aids = hab.smids
+        anchor = dict(i=eserder.ked["i"], s=eserder.snh, d=eserder.said)
+        if isinstance(hab, GroupHab):
+            if not self.interact:
+                print("Confirm does not support rotation for delegation approval with group multisig")
+                return False
 
-                        anchor = dict(i=eserder.ked["i"], s=eserder.snh, d=eserder.said)
-                        if self.interact:
-                            msg = hab.interact(data=[anchor], **self.eventKwargs)
-                        else:
-                            print("Confirm does not support rotation for delegation approval with group multisig")
-                            continue
+            anchorSn, anchorSaid = self.anchorGroup(hab, anchor)
+        else:
+            anchorSn, anchorSaid = self.anchorSingle(hab, anchor)
+            print(f'Delegator Prefix  {hab.pre}')
+            print(f'\tDelegate {eserder.pre} {typ} Anchored at Seq. No.  {hab.kever.sner.num}')
+            self.settle(hab, eserder)
 
-                        serder = SerderKERI(raw=msg)
-                        exn, atc = grouping.multisigInteractExn(ghab=hab, aids=aids, ixn=bytearray(msg),
-                                                                version=Vrsn_1_0, kind=Kinds.json)
-                        local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + atc),
-                                                                framed=True,
-                                                                processive=False)[0]
-                        self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                              tsgs=local.tsgs, cigars=local.cigars,
-                                              essrs=local.essrs)
-                        self.mux.add(local.serder)
-                        others = list(oset(hab.smids + (hab.rmids or [])))
-                        others.remove(hab.mhab.pre)
+        print(f"Delegate {eserder.pre} {typ} event committed.")
 
-                        for recpt in others:  # send notification to other participants as a signalling mechanism
-                            self.postman.send(src=hab.mhab.pre, dest=recpt, topic="multisig", serder=exn,
-                                              attachment=atc)
+        # TODO: once both delegables and misfit escrows are automated then refactor
+        #   the following direct removal to instead rely on normal escrow processing.
+        self.hby.db.delegables.rem(keys=(pre, sn), val=edig)
+        self._addAuthorizerSeal(pre, edig, anchorSn=anchorSn, anchorSaid=anchorSaid)
+        self._processEvent(pre=pre, edig=edig, eserder=eserder, anchorSn=anchorSn,
+                           anchorSaid=anchorSaid)
+        return True
 
-                        prefixer = Prefixer(qb64=hab.pre)
-                        sner = Number(num=serder.sn, code=NumDex.Huge)  # maybe serder.sner instead so not Huge
-                        diger = Diger(qb64b=serder.saidb)
-                        self.counselor.start(ghab=hab, prefixer=prefixer, number=sner, diger=diger)
+    def anchorGroup(self, hab, anchor):
+        """ Anchor in an interaction event of a group delegator and wait for the other members
 
-                        while True:
-                            saider = self.hby.db.cgms.get(keys=(prefixer.qb64, sner.qb64))
-                            if saider is not None:
-                                break
+        Parameters:
+            hab (GroupHab): of the delegator
+            anchor (dict): seal
 
-                            yield self.tock
+        Returns:
+            tuple[int, str]: sequence number and qb64 SAID of the anchoring event
+        """
+        def step():
+            # one step, so that no proposal of another member gets in between
+            msg = hab.interact(data=[anchor], **self.eventKwargs)
 
-                        print(f"Delegate {eserder.pre} {typ} event committed.")
+            serder = SerderKERI(raw=msg)
+            exn, atc = grouping.multisigInteractExn(ghab=hab, aids=hab.smids, ixn=bytearray(msg),
+                                                    version=Vrsn_1_0, kind=Kinds.json)
+            propose(self.mux, exn, atc)
+            return serder, exn, atc
 
-                        # TODO: once both delegables and misfit escrows are automated then refactor
-                        #   the following direct removal to instead rely on normal escrow processing.
-                        self.hby.db.delegables.rem(keys=(pre, sn), val=edig)
-                        self._addAuthorizerSeal(pre, edig, anchorSn=serder.sn, anchorSaid=serder.said)
-                        self._processEvent(pre=pre, edig=edig, eserder=eserder, anchorSn=serder.sn, anchorSaid=serder.said)
-                        self.remove(self.toRemove)
-                        return True
+        serder, exn, atc = self.hby.scribe.perform(step)
 
-                    else:
-                        cur = hab.kever.sner.num
+        others = list(oset(hab.smids + (hab.rmids or [])))
+        others.remove(hab.mhab.pre)
+        # send notification to other participants as a signalling mechanism
+        sendings = [self.postman.send(src=hab.mhab.pre, dest=recpt, topic="multisig", serder=exn,
+                                      attachment=atc) for recpt in others]
 
-                        anchor = dict(i=eserder.ked["i"], s=eserder.snh, d=eserder.said)
-                        if self.interact:
-                            hab.interact(data=[anchor], framed=True, **self.eventKwargs)
-                        else:
-                            hab.rotate(data=[anchor], framed=True, **self.eventKwargs)
+        prefixer = Prefixer(qb64=hab.pre)
+        number = Number(num=serder.sn, code=NumDex.Huge)
+        diger = Diger(qb64b=serder.saidb)
+        self.counselor.counsel(ghab=hab, prefixer=prefixer, number=number, diger=diger).get()
+        self.hby.until(lambda: self.hby.db.cgms.get(keys=(prefixer.qb64, number.qb64)))
+        flush(*sendings)
 
-                        auths = {}
-                        if self.authenticate:
-                            codeTime = helping.fromIso8601(
-                                self.codeTime) if self.codeTime is not None else helping.nowIso8601()
-                            for arg in self.codes:
-                                (wit, code) = arg.split(":")
-                                auths[wit] = f"{code}#{codeTime}"
+        return serder.sn, serder.said
 
-                            for wit in hab.kever.wits:
-                                if wit in auths:
-                                    continue
-                                code = input(f"Entire code for {wit}: ")
-                                auths[wit] = f"{code}#{helping.nowIso8601()}"
+    def anchorSingle(self, hab, anchor):
+        """ Anchor in an event of a delegator and wait for its witness receipts
 
-                        witDoer = WitnessReceiptor(hby=self.hby, auths=auths)
-                        self.extend(doers=[witDoer])
-                        self.toRemove.append(witDoer)
-                        yield self.tock
+        Parameters:
+            hab (Hab): of the delegator
+            anchor (dict): seal
 
-                        if hab.kever.wits:
-                            witDoer.msgs.append(dict(pre=hab.pre, sn=cur+1))
-                            while not witDoer.cues:
-                                _ = yield self.tock
+        Returns:
+            tuple[int, str]: sequence number and qb64 SAID of the anchoring event
+        """
+        if self.interact:
+            hab.interact(data=[anchor], framed=True, **self.eventKwargs)
+        else:
+            hab.rotate(data=[anchor], framed=True, **self.eventKwargs)
 
-                        print(f'Delegator Prefix  {hab.pre}')
-                        print(f'\tDelegate {eserder.pre} {typ} Anchored at Seq. No.  {hab.kever.sner.num}')
+        auths = witnessCodes(hab.kever.wits, self.codes, self.codeTime) if self.authenticate else {}
 
-                        # wait for confirmation of fully committed event
-                        if eserder.pre in self.hby.kevers:
-                            self.witq.query(src=hab.pre, pre=eserder.pre, sn=eserder.sn, **kwa)
+        if hab.kever.wits:
+            WitnessReceiptor.start(hby=self.hby, auths=auths).proxy().receipt(
+                hab.pre, sn=hab.kever.sn).get()
 
-                            while self.hby.kevers[eserder.pre].sn < eserder.sn:
-                                yield self.tock
+        return hab.kever.sn, hab.kever.serder.said
 
-                            print(f"Delegate {eserder.pre} {typ} event committed.")
-                        else:  # It should be an inception event then...
-                            wits = [werfer.qb64 for werfer in eserder.berfers]
-                            self.witq.query(src=hab.pre, pre=eserder.pre, sn=eserder.sn, wits=wits,
-                                            **kwa)
+    def settle(self, hab, eserder):
+        """ Query until the event of the delegate is fully committed
 
-                            while eserder.pre not in self.hby.kevers:
-                                yield self.tock
+        Parameters:
+            hab (Hab): of the delegator
+            eserder (SerderKERI): event of the delegate
+        """
+        kevers = self.hby.kevers
+        kwa = dict(self.queryKwargs)
+        if eserder.pre not in kevers:  # must be an inception event
+            kwa["wits"] = [werfer.qb64 for werfer in eserder.berfers]
 
-                            print(f"Delegate {eserder.pre} {typ} event committed.")
-
-                        # TODO: once both delegables and misfit escrows are automated then refactor
-                        #   the following direct removal to instead rely on normal escrow processing.
-                        self.hby.db.delegables.rem(keys=(pre, sn), val=edig)
-                        self._addAuthorizerSeal(pre, edig, anchorSn=hab.kever.sn, anchorSaid=hab.kever.serder.said)
-                        self._processEvent(pre=pre, edig=edig, eserder=eserder,
-                                           anchorSn=hab.kever.sn, anchorSaid=hab.kever.serder.said)
-                        self.remove(self.toRemove)
-                        return True
-
-                yield self.tock
-
-            yield self.tock
-
+        self.witq.query(src=hab.pre, pre=eserder.pre, sn=eserder.sn, **kwa).get()
+        self.hby.until(lambda: eserder.pre in kevers and kevers[eserder.pre].sn >= eserder.sn)
     def escrowed(self):
+        """ Returns list of (pre, sn, edig) of each event that awaits approval """
         esc = []
         for (pre, sn), edig in self.hby.db.delegables.getTopItemIter():
             esc.append((pre, sn, edig))

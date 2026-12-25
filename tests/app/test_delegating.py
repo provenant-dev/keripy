@@ -3,10 +3,7 @@
 tests.app.delegating module
 
 """
-import time
 from types import SimpleNamespace
-
-from hio.base import doing, tyming
 
 import pytest
 
@@ -14,17 +11,19 @@ from keri.kering import Schemes, Version, Vrsn_1_0, Vrsn_2_0, Kinds
 from keri.core import Salter, Kevery, Parser, Seqner, Diger, delcept
 
 from keri.app import (Anchorer, DelegateRequestHandler, Receiptor,
-                      Notifier, setupWitness, openHby,
+                      Notifier, openHby,
                       openHab, delegateRequestExn)
 from keri.peer import Exchanger
+
+from tests.crewing import crewing, stubActor
 
 
 def test_anchorer_explicit_version_propagates_to_postman():
     with openHby(name="del", salt=Salter(raw=b'0123456789ghijkl').qb64) as delHby:
         bts = Anchorer(hby=delHby, version=Version)
 
-        assert bts.postman.version == Version
-        assert bts.postman.kind == Kinds.json
+        assert bts.postman.version.get() == Version
+        assert bts.postman.kind.get() == Kinds.json
 
 
 def test_anchorer_does_not_complete_skipped_witness_publication():
@@ -32,7 +31,6 @@ def test_anchorer_does_not_complete_skipped_witness_publication():
         hab = hby.makeHab(name="delegated")
         serder = hab.kever.serder
         anchorer = Anchorer(hby=hby)
-        anchorer.publishers[hab.pre] = SimpleNamespace(idle=True, cues=[])
         hby.db.dpub.pin(keys=(hab.pre, serder.said), val=serder)
 
         anchorer.processWitnessPublication()
@@ -41,122 +39,93 @@ def test_anchorer_does_not_complete_skipped_witness_publication():
         assert hby.db.cdel.get(keys=hab.pre, on=serder.sn) is None
 
 
+def test_anchorer_completes_only_once_published(monkeypatch):
+    """An approved delegation stays in escrow until the publisher reports that
+    the delegator's events were sent to the witnesses."""
+    published = []
+    monkeypatch.setattr("keri.app.delegating.WitnessPublisher",
+                        stubActor("WitnessPublisher",
+                                  publish=lambda **kwa: published.append(kwa)))
+    with openHby(name="del", temp=True) as delHby, crewing() as crew:
+        palHab = delHby.makeHab(name="pal")
+        proxyHab = delHby.makeHab(name="proxy")
+        delHab = delHby.makeHab(name="del", delpre=palHab.pre)
+        serder = delHab.kever.serder
+        anchorer = crew.start(Anchorer, hby=delHby, version=Version)
+
+        crew.get(anchorer.delegation(pre=delHab.pre, proxy=proxyHab))
+        crew.get(anchorer.processEscrows())
+        assert not published  # not approved yet
+        palHab.interact(data=[dict(i=delHab.pre, s="0", d=serder.said)])
+        crew.wait(lambda: published, what="publication")
+
+        crew.get(anchorer.processEscrows())  # handed over, but not yet sent
+        assert delHby.db.dpub.get(keys=(delHab.pre, serder.said)) is not None
+        assert delHby.db.cdel.get(keys=delHab.pre, on=serder.sn) is None
+
+        done = [kwa for kwa in published if kwa["done"] is not None]
+        assert done == published[-1:]
+        done[0]["done"](done[0]["said"]).get(timeout=5)
+        crew.get(anchorer.processEscrows())
+        assert delHby.db.dpub.get(keys=(delHab.pre, serder.said)) is None
+        assert delHby.db.cdel.get(keys=delHab.pre, on=serder.sn).qb64 == serder.said
+
+
 def test_anchorer(seeder, witnessPorter):
     with openHby(name="wes", salt=Salter(raw=b'wess-the-witness').qb64) as wesHby, \
             openHby(name="pal", salt=Salter(raw=b'0123456789abcdef').qb64) as palHby, \
-            openHby(name="del", salt=Salter(raw=b'0123456789ghijkl').qb64) as delHby:
+            openHby(name="del", salt=Salter(raw=b'0123456789ghijkl').qb64) as delHby, \
+            crewing() as crew:
 
         witnessPorts, witnessUrls = witnessPorter("wes")
-        wesDoers = setupWitness(alias="wes", hby=wesHby,
-                                tcpPort=witnessPorts["wes"]["tcp"],
-                                httpPort=witnessPorts["wes"]["http"])
-        witDoer = Receiptor(hby=palHby)
+        wesHab = crew.witness(alias="wes", hby=wesHby,
+                              tcpPort=witnessPorts["wes"]["tcp"],
+                              httpPort=witnessPorts["wes"]["http"]).hab
+        for hby in (palHby, delHby):
+            seeder.seedWitEnds(hby.db, witHabs=[wesHab],
+                               protocols=[Schemes.http], witnessUrls=witnessUrls)
 
-        bts = Anchorer(hby=delHby, version=Version)
+        receiptor = crew.start(Receiptor, hby=palHby)
+        anchorer = crew.start(Anchorer, hby=delHby, version=Version)
 
-        wesHab = wesHby.habByName(name="wes")
-        seeder.seedWitEnds(palHby.db, witHabs=[wesHab],
-                           protocols=[Schemes.http], witnessUrls=witnessUrls)
-        seeder.seedWitEnds(delHby.db, witHabs=[wesHab],
-                           protocols=[Schemes.http], witnessUrls=witnessUrls)
+        # the delegator, receipted by the witness and then known to the delegate
+        palHab = palHby.makeHab(name="pal", wits=[wesHab.pre], transferable=True)
+        assert palHab.pre == "ECF_sIdpuhOhnEw9zV6cq6ZWLKGJbjH052_xiJT7Uh6z"
+        assert list(crew.get(receiptor.receipt(palHab.pre))) == [wesHab.pre]
 
-        opts = dict(
-            wesHab=wesHab,
-            palHby=palHby,
-            delHby=delHby,
-            witDoer=witDoer,
-            bts=bts,
-        )
+        def learn(fn):
+            """Give the delegate the witnessed event of the delegator at fn"""
+            msg = next(wesHab.db.clonePreIter(pre=palHab.pre, fn=fn,
+                                              version=palHab.kever.serder.pvrsn))
+            Parser().parseOne(ims=bytearray(msg), kvy=Kevery(db=delHby.db, local=True), local=True)
 
-        doers = wesDoers + [witDoer, bts, doing.doify(anchorer_test_do, **opts)]
+        learn(fn=0)
+        assert palHab.pre in delHby.kevers
 
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(tock=tock, limit=limit, doers=doers)
-        doist.enter()
+        proxyHab = delHby.makeHab(name="proxy", icount=1, isith='1', ncount=1, nsith='1',
+                                  wits=[wesHab.pre])
+        assert proxyHab.pre == "EGZAaQojJNOisD7281bjtBIitqVZe_pcQicrCg67ydZk"
 
-        tymer = tyming.Tymer(tymth=doist.tymen(), duration=doist.limit)
+        delHab = delHby.makeHab(name="del", icount=1, isith='1', ncount=1, nsith='1',
+                                wits=[wesHab.pre],
+                                delpre=palHab.pre)
+        assert delHab.pre == "EMpwOy9MNXUPMBBTSYr6_qsdPsloIVlZJx_LbdLi4fwQ"
 
-        while not tymer.expired:
-            doist.recur()
-            time.sleep(doist.tock)
-        # doist.do(doers=doers)
+        crew.get(anchorer.delegation(pre=delHab.pre, proxy=proxyHab))
+        palHab.rotate(data=[dict(i=delHab.pre, s="0", d=delHab.kever.serder.said)],
+                      framed=True)
+        crew.get(receiptor.receipt(palHab.pre))
+        learn(fn=1)
 
-        assert doist.limit == limit
+        # the seal of the delegator's anchoring event is what the anchorer must save
+        couple = Seqner(sn=palHab.kever.sn).qb64b + Diger(qb64b=palHab.kever.serder.saidb).qb64b
 
-        doist.exit()
+        def saved():
+            return delHby.db.aess.get(keys=(delHab.kever.prefixer.qb64b, delHab.kever.serder.saidb))
 
-        palHab = palHby.habByName("pal")
-        delHab = delHby.habByName("del")
-        # Get the value of the seal created when delegation is anchored
-        seqner = Seqner(sn=palHab.kever.sn)
-        diger = Diger(qb64b=palHab.kever.serder.saidb)
-        couple = seqner.qb64b + diger.qb64b
-        result = delHby.db.aess.get(keys=(delHab.kever.prefixer.qb64b, delHab.kever.serder.saidb))
-        assert result is not None
-        rnumber, rdiger = result
+        crew.wait(saved, what="authorizing event seal")
+        rnumber, rdiger = saved()
         assert rnumber.qb64b + rdiger.qb64b == couple
-
-
-def anchorer_test_do(tymth=None, tock=0.0, **opts):
-    yield tock  # enter context
-
-    wesHab = opts["wesHab"]
-    palHby = opts["palHby"]
-    delHby = opts["delHby"]
-    witDoer = opts["witDoer"]
-    bts = opts["bts"]
-
-    palHab = palHby.makeHab(name="pal", wits=[wesHab.pre], transferable=True)
-
-    assert palHab.pre == "ECF_sIdpuhOhnEw9zV6cq6ZWLKGJbjH052_xiJT7Uh6z"
-
-    witDoer.msgs.append(dict(pre=palHab.pre))
-    while not witDoer.cues:
-        yield tock
-
-    witDoer.cues.popleft()
-    msg = next(wesHab.db.clonePreIter(pre=palHab.pre, version=palHab.kever.serder.pvrsn))
-    kvy = Kevery(db=delHby.db, local=True)
-    Parser().parseOne(ims=bytearray(msg), kvy=kvy, local=True)
-
-    while palHab.pre not in delHby.kevers:
-        yield tock
-
-    proxyHab = delHby.makeHab(name="proxy", icount=1, isith='1', ncount=1, nsith='1',
-                              wits=[wesHab.pre])
-    assert proxyHab.pre == "EGZAaQojJNOisD7281bjtBIitqVZe_pcQicrCg67ydZk"
-
-    delHab = delHby.makeHab(name="del", icount=1, isith='1', ncount=1, nsith='1',
-                            wits=[wesHab.pre],
-                            delpre=palHab.pre)
-    assert delHab.pre == "EMpwOy9MNXUPMBBTSYr6_qsdPsloIVlZJx_LbdLi4fwQ"
-
-    bts.delegation(pre=delHab.pre, proxy=proxyHab)
-    palHab.rotate(data=[dict(i=delHab.pre, s="0", d=delHab.kever.serder.said)],
-                  framed=True)
-    witDoer.msgs.append(dict(pre=palHab.pre))
-    while not witDoer.cues:
-        yield tock
-    witDoer.cues.popleft()
-
-    # Get the value of the seal created when delegation is anchored
-    couple = Seqner(sn=palHab.kever.sn).qb64b + palHab.kever.serder.saidb
-
-    msg = next(wesHab.db.clonePreIter(pre=palHab.pre, fn=1, version=palHab.kever.serder.pvrsn))
-    kvy = Kevery(db=delHby.db, local=True)
-    Parser().parseOne(ims=bytearray(msg), kvy=kvy, local=True)
-
-    # Wait for the anchor.  If we timeout before that happens, assertion in test will fail
-    seqner = Seqner(sn=palHab.kever.sn)
-    diger = Diger(qb64b=palHab.kever.serder.saidb)
-    couple = seqner.qb64b + diger.qb64b
-
-    while result := delHby.db.aess.get(keys=(delHab.kever.prefixer.qb64b, delHab.kever.serder.saidb)):
-        rnumber, rdiger = result
-        if rnumber.qb64b + rdiger.qb64b == couple:
-            break
-        yield tock
 
 
 def test_delegation_request(mockHelpingNowUTC):

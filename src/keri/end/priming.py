@@ -10,7 +10,7 @@ import logging
 
 from keri import __version__
 
-from hio.help import ogler
+from ..help import ogler
 
 logger = ogler.getLogger()
 

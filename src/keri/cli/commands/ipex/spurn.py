@@ -6,21 +6,17 @@ keri.app.cli.commands module
 import argparse
 import os
 
-from hio.base import doing
-
-from ...common import Parsery, setupHby
+from ...common import Parsery, setupHby, closing
 
 from ....kering import Vrsn_1_0
-from ....app import (Notifier, StreamPoster, Organizer,
-                     GroupHab, Multiplexor, MailboxDirector,
-                     multisigExn)
+from ....app import Notifier, StreamPoster, GroupHab, Multiplexor, MailboxDirector, multisigExn
 from ....app.grouping import loadHandlers
 
-from ....core import Kevery, Parser
+from ....core import Parser
 from ....peer import Exchanger, cloneMessage
 from ....vc import Ipex, ipexSpurnExn
 from ....vc.protocoling import loadHandlers as loadHandlersProtocoling
-from ....vdr import Regery, Verifier, Tevery
+from ....vdr import Regery
 
 
 parser = argparse.ArgumentParser(description='Reject an IPEX apply, offer, agree or grant message', 
@@ -35,111 +31,79 @@ parser.add_argument("--message", "-m", help="optional human readable message to 
 
 
 def handler(args):
-    ed = SpurnDoer(name=args.name,
-                   alias=args.alias,
-                   base=args.base,
-                   bran=args.bran,
-                   said=args.said,
-                   message=args.message)
-    return [ed]
+    """ Command line handler for spurning an IPEX message """
+    spurn(name=args.name, alias=args.alias, base=args.base, bran=args.bran, said=args.said,
+          message=args.message)
 
 
-class SpurnDoer(doing.DoDoer):
+def spurn(name, alias, base, bran, said, message):
+    """ Reject an IPEX apply, offer, agree or grant message
 
-    def __init__(self, name, alias, base, bran, said, message):
-        self.said = said
-        self.message = message
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.org = Organizer(hby=self.hby)
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        said (str): qb64 SAID of the message to spurn
+        message (str): human readable text to send along
+    """
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
+        hab = hby.habByName(alias)
 
-        kvy = Kevery(db=self.hby.db)
-        tvy = Tevery(db=self.hby.db, reger=self.rgy.reger)
-        vry = Verifier(hby=self.hby, reger=self.rgy.reger)
+        notifier = Notifier(hby)
+        mux = Multiplexor(hby, notifier=notifier)
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(exc, mux)
+        loadHandlersProtocoling(hby, exc=exc, notifier=notifier)
 
-        self.psr = Parser(kvy=kvy, tvy=tvy, vry=vry)
-
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(self.exc, mux)
-        loadHandlersProtocoling(self.hby, exc=self.exc, notifier=notifier)
-
-        mbx = MailboxDirector(hby=self.hby,
+        MailboxDirector.start(hby=hby,
                               topics=["/receipt", "/multisig", "/replay", "/credential"],
-                              exc=self.exc)
+                              exc=exc)
 
-        self.toRemove = [mbx]
-        super(SpurnDoer, self).__init__(doers=self.toRemove + [doing.doify(self.spurnDo)])
-
-    def spurnDo(self, tymth, tock=0.0, **kwa):
-        """ Sprun any IPEX message
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        ipex, pathed = cloneMessage(self.hby, self.said)
+        ipex, _ = cloneMessage(hby, said)
         if ipex is None:
-            raise ValueError(f"exn message said={self.said} not found")
+            raise ValueError(f"exn message said={said} not found")
 
         route = ipex.ked['r']
         verb = os.path.basename(os.path.normpath(route))
 
         if verb not in (Ipex.apply, Ipex.offer, Ipex.agree, Ipex.grant):
-            raise ValueError(f"exn said={self.said} is not a spurnable message, route={route}")
+            raise ValueError(f"exn said={said} is not a spurnable message, route={route}")
 
         recp = ipex.ked['i']
-        gvrsn = self.hab.kever.serder.pvrsn
-        exn, atc = ipexSpurnExn(hab=self.hab, message=self.message, spurned=ipex,
-                               gvrsn=gvrsn)
+        gvrsn = hab.kever.serder.pvrsn
+        exn, atc = ipexSpurnExn(hab=hab, message=message, spurned=ipex, gvrsn=gvrsn)
         msg = bytearray(exn.raw)
         msg.extend(atc)
 
-        Parser().parseOne(ims=bytes(msg), exc=self.exc)
+        Parser().parseOne(ims=bytes(msg), exc=exc)
 
-        spurn, _ = cloneMessage(self.hby, exn.said)
-        if spurn is None:
+        saved, _ = cloneMessage(hby, exn.said)
+        if saved is None:
             raise ValueError(f"Invalid spurn evt={exn.ked}, not saved")
 
-        if isinstance(self.hab, GroupHab):
-            wexn, watc = multisigExn(self.hab, exn=msg, version=Vrsn_1_0)
+        sendings = []
+        if isinstance(hab, GroupHab):
+            wexn, watc = multisigExn(hab, exn=msg, version=Vrsn_1_0)
 
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+            smids = hab.db.signingMembers(pre=hab.pre)
+            smids.remove(hab.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                postman = StreamPoster(hby=self.hby, hab=self.hab.mhab, recp=recp, topic="multisig")
-                postman.send(serder=wexn,
-                             attachment=watc, gvrsn=Vrsn_1_0)
-                doer = doing.DoDoer(doers=postman.deliver())
-                self.extend([doer])
+            for part in smids:  # this goes to other participants only as a signaling mechanism
+                postman = StreamPoster.start(hby=hby, hab=hab.mhab, recp=part,
+                                             topic="multisig").proxy()
+                postman.send(serder=wexn, attachment=watc, gvrsn=Vrsn_1_0).get()
+                sendings.append(postman.deliver())
 
-            while not self.exc.complete(said=wexn.said):
-                yield self.tock
+            hby.until(lambda: exc.complete(said=exn.said))
 
-        if self.exc.lead(self.hab, said=exn.said):
+        if exc.lead(hab, said=exn.said):
             print("Sending spurn message...")
-            postman = StreamPoster(hby=self.hby, hab=self.hab, recp=recp, topic="credential")
-            postman.send(serder=exn,
-                         attachment=atc, gvrsn=gvrsn)
+            postman = StreamPoster.start(hby=hby, hab=hab, recp=recp, topic="credential").proxy()
+            postman.send(serder=exn, attachment=atc, gvrsn=gvrsn).get()
+            sendings.append(postman.deliver())
 
-            doer = doing.DoDoer(doers=postman.deliver())
-            self.extend([doer])
-
-            while not doer.done:
-                yield self.tock
-
-        self.remove(self.toRemove)
+        for sending in sendings:
+            sending.get()

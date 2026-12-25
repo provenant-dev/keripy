@@ -9,7 +9,7 @@ import os
 import platform
 import logging
 
-from hio.help import ogling
+from keri.help import ogling
 
 from keri import help
 

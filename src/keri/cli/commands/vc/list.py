@@ -5,15 +5,14 @@ keri.kli.commands module
 
 """
 import argparse
+import time
 import datetime
 import json
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import (Parsery, Colors, Symbols,
-                       setupHby, aliasInput)
+from ...common import Parsery, Colors, Symbols, setupHby, aliasInput, closing
 
 from ....kering import ConfigurationError
 from ....app import MailboxDirector
@@ -40,116 +39,93 @@ parser.add_argument("--schema", help="Display only credentials with the given sc
 
 
 def list_credentials(args):
-    """ Command line list credential registries handler
+    """ Command line handler for listing credentials """
+    if args.schema is not None and args.schema == "":
+        raise ConfigurationError("--schema value must not be empty.  Provide a valid qb64 SAID.")
 
+    listCredentials(name=args.name, alias=args.alias, base=args.base, bran=args.bran,
+                    verbose=args.verbose, poll=args.poll, said=args.said, issued=args.issued,
+                    schema=args.schema)
+
+
+def listCredentials(name, alias, base, bran, verbose=False, poll=False, said=False, issued=False,
+                    schema=None):
+    """ Print received or issued credentials
+
+    Parameters:
+        name (str): name of the keystore
+        alias (str|None): of the local identifier. None means ask
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        verbose (bool): True means print credentials in full
+        poll (bool): True means check mailboxes for credentials first
+        said (bool): True means print only the SAID of each credential
+        issued (bool): True means list issued instead of received credentials
+        schema (str|None): qb64 SAID of schema to list credentials of. None means any
     """
-    ld = ListDoer(name=args.name,
-                  alias=args.alias,
-                  base=args.base,
-                  bran=args.bran,
-                  verbose=args.verbose,
-                  poll=args.poll,
-                  said=args.said,
-                  issued=args.issued,
-                  schema=args.schema)
-    return [ld]
-
-
-class ListDoer(doing.DoDoer):
-
-    def __init__(self, name, alias, base, bran, verbose=False, poll=False, said=False, issued=False, schema=None):
-        self.verbose = verbose
-        self.poll = poll
-        self.said = said
-        self.issued = issued
-
-        if schema is not None and schema == "":
-            raise ConfigurationError("--schema value must not be empty.  Provide a valid qb64 SAID.")
-
-        self.schema = schema
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
         if alias is None:
-            alias = aliasInput(self.hby)
+            alias = aliasInput(hby)
 
-        self.hab = self.hby.habByName(alias)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.vry = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.mbx = MailboxDirector(hby=self.hby, topics=['/credential'], verifier=self.vry)
+        hab = hby.habByName(alias)
+        vry = Verifier(hby=hby, reger=rgy.reger)
+        mbx = MailboxDirector.start(hby=hby, topics=['/credential'], verifier=vry).proxy()
+        # as the original, look only after the escrows have been processed once
+        mbx.processEscrows().get()
+        kind = 'issued' if issued else 'received'
 
-        doers = [self.mbx, doing.doify(self.listDo)]
-
-        super(ListDoer, self).__init__(doers=doers)
-
-    def listDo(self, tymth, tock=0.0, **kwa):
-        """ Check for any credential messages in mailboxes and list all held credentials
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.poll:
+        if poll:
+            times = mbx.times.get()
             end = helping.nowUTC() + datetime.timedelta(seconds=5)
-            sys.stdout.write(f"Checking mailboxes for any {'issued' if self.issued else 'received'} credentials")
+            sys.stdout.write(f"Checking mailboxes for any {kind} credentials")
             sys.stdout.flush()
             while helping.nowUTC() < end:
                 sys.stdout.write(".")
                 sys.stdout.flush()
-                if "/credential" in self.mbx.times:
-                    end = self.mbx.times['/credential'] + datetime.timedelta(seconds=5)
-                yield 1.0
+                if "/credential" in times:
+                    end = times['/credential'] + datetime.timedelta(seconds=5)
+                time.sleep(1.0)
             print("\n")
 
-        if self.issued:
-            saids = self.rgy.reger.issus.get(keys=self.hab.pre)
+        if issued:
+            saids = rgy.reger.issus.get(keys=hab.pre)
         else:
-            saids = self.rgy.reger.subjs.get(keys=self.hab.pre)
+            saids = rgy.reger.subjs.get(keys=hab.pre)
 
-        if self.schema is not None:
-            scads = self.rgy.reger.schms.get(keys=self.schema)
-            saids = [saider for saider in saids if saider.qb64 in [saider.qb64 for saider in scads]]
+        if schema is not None:
+            scads = [saider.qb64 for saider in rgy.reger.schms.get(keys=schema)]
+            saids = [saider for saider in saids if saider.qb64 in scads]
 
-        if self.said:
-            for said in saids:
-                print(said.qb64)
-        else:
-            print(f"Current {'issued' if self.issued else 'received'}"
-                  f" credentials for {self.hab.name} ({self.hab.pre}):\n")
-            creds = self.rgy.reger.cloneCreds(saids, self.hab.db)
-            for idx, cred in enumerate(creds):
-                sad = cred['sad']
-                status = cred["status"]
-                schema = sad['s']
-                scraw = self.mbx.verifier.resolver.resolve(schema)
-                if not scraw:
-                    raise ConfigurationError("Credential schema {} not found".format(schema))
+        if said:
+            for saider in saids:
+                print(saider.qb64)
+            return
 
-                schemer = Schemer(raw=scraw)
-                print(f"Credential #{idx+1}: {sad['d']}")
-                print(f"    Type: {schemer.sed['title']}")
-                if status['et'] == 'iss' or status['et'] == 'bis':
-                    print(f"    Status: Issued {Colors.OKGREEN}{Symbols.CHECKMARK}{Colors.ENDC}")
-                elif status['et'] == 'rev' or status['et'] == 'brv':
-                    print(f"    Status: Revoked {Colors.FAIL}{Symbols.FAILED}{Colors.ENDC}")
-                else:
-                    print(f"    Status: Unknown")
-                print(f"    Issued by {sad['i']}")
-                print(f"    Issued on {status['dt']}")
+        print(f"Current {kind} credentials for {hab.name} ({hab.pre}):\n")
+        creds = rgy.reger.cloneCreds(saids, hab.db)
+        for idx, cred in enumerate(creds):
+            sad = cred['sad']
+            status = cred["status"]
+            scraw = vry.resolver.resolve(sad['s'])
+            if not scraw:
+                raise ConfigurationError("Credential schema {} not found".format(sad['s']))
 
-                if self.verbose:
-                    bsad = json.dumps(sad, indent=2)
-                    print("    Full Credential:")
-                    for line in bsad.splitlines():
-                        print(f"\t{line}")
+            schemer = Schemer(raw=scraw)
+            print(f"Credential #{idx+1}: {sad['d']}")
+            print(f"    Type: {schemer.sed['title']}")
+            if status['et'] == 'iss' or status['et'] == 'bis':
+                print(f"    Status: Issued {Colors.OKGREEN}{Symbols.CHECKMARK}{Colors.ENDC}")
+            elif status['et'] == 'rev' or status['et'] == 'brv':
+                print(f"    Status: Revoked {Colors.FAIL}{Symbols.FAILED}{Colors.ENDC}")
+            else:
+                print("    Status: Unknown")
+            print(f"    Issued by {sad['i']}")
+            print(f"    Issued on {status['dt']}")
 
-        self.remove([self.mbx])
+            if verbose:
+                bsad = json.dumps(sad, indent=2)
+                print("    Full Credential:")
+                for line in bsad.splitlines():
+                    print(f"\t{line}")

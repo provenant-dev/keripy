@@ -14,7 +14,6 @@ from ..app import directing
 from ..demo import demoing
 
 
-
 def runDemo(name="eve", remote=5620, local=5621, expire=0.0):
     """
     Setup and run one demo controller for Eve
@@ -28,13 +27,15 @@ def runDemo(name="eve", remote=5620, local=5621, expire=0.0):
                                                 path=name,
                                                 temp=True)]
 
-    doers = demoing.setupDemoController(secrecies=secrecies,
-                                        name=name,
-                                        remotePort=remote,
-                                        localPort=local)
+    hby = demoing.setupDemoController(secrecies=secrecies,
+                                      name=name,
+                                      remotePort=remote,
+                                      localPort=local)
 
-    directing.runController(doers=doers, expire=expire)
-
+    try:
+        directing.runController(hby, expire=expire)
+    finally:
+        hby.close(clear=True)
 
 
 def parseArgs(version=__version__):

@@ -7,7 +7,6 @@ import argparse
 import secrets
 
 import string
-from hio.base import doing
 
 
 parser = argparse.ArgumentParser(description='Print a new random salt')
@@ -18,13 +17,12 @@ PASSCODE_CHARS = string.ascii_lowercase + string.ascii_uppercase + '123456789'
 
 
 def handler(_):
-    return [doing.doify(salt)]
+    salt()
 
 
-def salt(tymth, tock=0.0, **kwa):
+def salt():
     """ Command line version handler
     """
-    _ = (yield tock)
 
     code = []
     for x in range(PASSCODE_SIZE):

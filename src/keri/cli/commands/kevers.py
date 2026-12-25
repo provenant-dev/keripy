@@ -5,13 +5,13 @@ keri.kli.commands module
 
 """
 import argparse
+import time
 import datetime
 
 import sys
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
-from ..common import Parsery, printExternal, setupHby
+from ..common import Parsery, printExternal, existingHby
 
 from ...app import MailboxDirector
 from ...core import SerderKERI
@@ -30,61 +30,54 @@ parser.add_argument("--verbose", "-V", help="print JSON of all current events", 
 
 
 def handler(args):
-    kwa = dict(args=args)
-    kever = KeverDoer(name=args.name, base=args.base, bran=args.bran, prefix=args.prefix, poll=args.poll,
-                      verbose=args.verbose)
-    return [kever]
+    """ Command line handler for printing the key state of an identifier """
+    kevers(name=args.name, base=args.base, bran=args.bran, prefix=args.prefix, poll=args.poll,
+           verbose=args.verbose)
 
 
-class KeverDoer(doing.DoDoer):
+def kevers(name, base, bran, prefix, poll=False, verbose=False):
+    """ Print the key state of an identifier
 
-    def __init__(self, name, base, bran, prefix, poll=False, verbose=False):
-        self.prefix = prefix
-        self.poll = poll
-        self.verbose = verbose
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.mbx = MailboxDirector(hby=self.hby,
-                                   topics=["/receipt", "/replay", "/multisig", "/credential",
-                                           "/delegate", "/challenge", "/oobi"])
-        doers = [self.mbx, doing.doify(self.kevers)]
-        super(KeverDoer, self).__init__(doers=doers)
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        prefix (str): qb64 identifier prefix to print
+        poll (bool): True means check mailboxes for events first
+        verbose (bool): True means print the events of the identifier too
+    """
+    with existingHby(name=name, base=base, bran=bran) as hby:
+        mbx = MailboxDirector.start(hby=hby,
+                                    topics=["/receipt", "/replay", "/multisig", "/credential",
+                                            "/delegate", "/challenge", "/oobi"]).proxy()
+        # as the original, look only after the escrows have been processed once
+        mbx.processEscrows().get()
 
-    def kevers(self, tymth, tock=0.0, **opts):
-        """ Command line status handler
-
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield tock)
-
-        if self.poll:
+        if poll:
             end = helping.nowUTC() + datetime.timedelta(seconds=5)
-            sys.stdout.write(f"Checking mailboxes for any events")
+            sys.stdout.write("Checking mailboxes for any events")
             sys.stdout.flush()
             while helping.nowUTC() < end:
                 sys.stdout.write(".")
                 sys.stdout.flush()
-                yield 1.0
+                time.sleep(1.0)
             print("\n")
 
-        if self.prefix not in self.hby.kevers:
-            print(f"identifier prefix {self.prefix} is not known locally")
-        else:
-            printExternal(self.hby, self.prefix)
+        if prefix not in hby.kevers:
+            print(f"identifier prefix {prefix} is not known locally")
+            return
 
-            if self.verbose:
-                kever = self.hby.kevers[self.prefix]
-                print("\nWitnesses:\t")
-                for idx, wit in enumerate(kever.wits):
-                    print(f'\t{idx + 1}. {wit}')
+        printExternal(hby, prefix)
+
+        if verbose:
+            kever = hby.kevers[prefix]
+            print("\nWitnesses:\t")
+            for idx, wit in enumerate(kever.wits):
+                print(f'\t{idx + 1}. {wit}')
+            print()
+
+            cloner = hby.db.clonePreIter(pre=prefix, fn=0)  # create iterator at 0
+            for msg in cloner:
+                srdr = SerderKERI(raw=msg)
+                print(srdr.pretty())
                 print()
-
-                cloner = self.hby.db.clonePreIter(pre=self.prefix, fn=0)  # create iterator at 0
-                for msg in cloner:
-                    srdr = SerderKERI(raw=msg)
-                    print(srdr.pretty())
-                    print()
-
-        self.remove([self.mbx])
-
-        return True

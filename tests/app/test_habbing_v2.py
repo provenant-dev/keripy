@@ -8,7 +8,6 @@ import pytest
 import os
 import uuid
 
-from hio.base import doing
 
 from keri.kering import (ConfigurationError, MissingEntryError,
                          Kinds, Roles, Schemes, Vrsn_2_0)
@@ -19,11 +18,11 @@ from keri.core import (Kramer, Kevery, Salter, Seqner, Number,
                        Diger, Dater, Parser, SerderKERI,
                        Tiers, MtrDex, NumDex)
 
-from keri.app import (Configer, ConfigerDoer, Habery,
-                      Hab, HaberyDoer, Keeper, KeeperDoer,
+from keri.app import (Configer, Habery,
+                      Hab, Keeper,
                       openHab, openHby, Algos)
 
-from keri.db import Baser, BaserDoer
+from keri.db import Baser
 from keri.recording import EndpointRecord, LocationRecord
 
 TEST_VERSION = Vrsn_2_0
@@ -157,12 +156,9 @@ def test_habery():
     temp = True
 
     # setup databases  for dependency injection and config file
-    ks = Keeper(name=base, temp=temp)  # not opened by default, doer opens
-    ksDoer = KeeperDoer(keeper=ks)  # doer do reopens if not opened and closes
-    db = Baser(name=base, temp=temp)  # not opened by default, doer opens
-    dbDoer = BaserDoer(baser=db)  # doer do reopens if not opened and closes
+    ks = Keeper(name=base, temp=temp)  # opened below
+    db = Baser(name=base, temp=temp)  # opened below
     cf = Configer(name=name, base=base, temp=temp)
-    cfDoer = ConfigerDoer(configer=cf)
     conf = cf.get()
     if not conf:  # setup config file
         curls = ["ftp://localhost:5620/"]
@@ -173,7 +169,6 @@ def test_habery():
     # setup habery
     hby = Habery(name=name, base=base, ks=ks, db=db, cf=cf, temp=temp,
                          bran=bran, salt=default_salt)
-    hbyDoer = HaberyDoer(habery=hby)  # setup doer
 
     assert hby.name == "main"
     assert hby.base == "keep"
@@ -181,35 +176,29 @@ def test_habery():
     assert not hby.inited
     assert hby.mgr is None
 
-    # need to run doers to open databases so can finish init
-    doers = [ksDoer, dbDoer, cfDoer, hbyDoer]
+    # open the databases so the habery can finish init
+    for resource in (ks, db, cf):
+        resource.reopen()
+    hby.setup(**hby._inits)
+    try:
+        assert hby.inited
+        assert hby.habs == {}
+        assert hby.mgr is not None
+        assert hby.mgr.seed == seed4bran
+        assert hby.mgr.aeid == aeid4seed
+        assert hby.mgr.salt == default_salt
+        assert hby.mgr.pidx == 1
+        assert hby.mgr.algo == Algos.salty
+        assert hby.mgr.tier == Tiers.low
 
-    # run components
-    tock = 0.03125
-    limit = 1.0
-    doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-    # doist.do(doers=doers)
-    deeds = doist.enter(doers=doers)
-    doist.recur(deeds=deeds)
-
-    assert hby.inited
-    assert hby.habs == {}
-    assert hby.mgr is not None
-    assert hby.mgr.seed == seed4bran
-    assert hby.mgr.aeid == aeid4seed
-    assert hby.mgr.salt == default_salt
-    assert hby.mgr.pidx == 1
-    assert hby.mgr.algo == Algos.salty
-    assert hby.mgr.tier == Tiers.low
-
-    assert hby.rtr.routes
-    assert hby.rvy.rtr == hby.rtr
-    assert hby.kvy.rvy == hby.rvy
-    assert hby.psr.kvy == hby.kvy
-    assert hby.psr.rvy == hby.rvy
-
-    doist.exit(deeds=deeds)
+        assert hby.rtr.routes
+        assert hby.rvy.rtr == hby.rtr
+        assert hby.kvy.rvy == hby.rvy
+        assert hby.psr.kvy == hby.kvy
+        assert hby.psr.rvy == hby.rvy
+    finally:
+        for resource in (cf, db, ks):  # injected, so not freed by hby.close()
+            resource.close(clear=True)
 
     assert not cf.opened
     assert not db.opened
@@ -227,7 +216,6 @@ def test_habery():
 
     # setup habery with resources
     hby = Habery(name=name, base=base, temp=temp, bran=bran, free=True, salt=default_salt)
-    hbyDoer = HaberyDoer(habery=hby)  # setup doer
 
     conf = hby.cf.get()
     if not conf:  # setup config file
@@ -242,35 +230,25 @@ def test_habery():
     assert hby.inited
     assert hby.mgr is not None
 
-    # habery doer to free resources on exit
-    doers = [hbyDoer]
+    # closing a habery that owns its resources frees them
+    try:
+        assert hby.inited
+        assert hby.habs == {}
+        assert hby.mgr is not None
+        assert hby.mgr.seed == seed4bran
+        assert hby.mgr.aeid == aeid4seed
+        assert hby.mgr.salt == default_salt
+        assert hby.mgr.pidx == 1
+        assert hby.mgr.algo == Algos.salty
+        assert hby.mgr.tier == Tiers.low
 
-    # run components
-    tock = 0.03125
-    limit = 1.0
-    doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-    # doist.do(doers=doers)
-    deeds = doist.enter(doers=doers)
-    doist.recur(deeds=deeds)
-
-    assert hby.inited
-    assert hby.habs == {}
-    assert hby.mgr is not None
-    assert hby.mgr.seed == seed4bran
-    assert hby.mgr.aeid == aeid4seed
-    assert hby.mgr.salt == default_salt
-    assert hby.mgr.pidx == 1
-    assert hby.mgr.algo == Algos.salty
-    assert hby.mgr.tier == Tiers.low
-
-    assert hby.rtr.routes
-    assert hby.rvy.rtr == hby.rtr
-    assert hby.kvy.rvy == hby.rvy
-    assert hby.psr.kvy == hby.kvy
-    assert hby.psr.rvy == hby.rvy
-
-    doist.exit(deeds=deeds)
+        assert hby.rtr.routes
+        assert hby.rvy.rtr == hby.rtr
+        assert hby.kvy.rvy == hby.rvy
+        assert hby.psr.kvy == hby.kvy
+        assert hby.psr.rvy == hby.rvy
+    finally:
+        hby.close(clear=hby.temp)
 
     assert not hby.cf.opened
     assert not hby.db.opened

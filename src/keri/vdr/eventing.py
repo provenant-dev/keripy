@@ -12,7 +12,8 @@ from ordered_set import OrderedSet as oset
 from math import ceil
 from  ordered_set import OrderedSet as oset
 
-from hio.help import decking, ogler
+from ..acting import owned
+from ..help import decking, ogler
 
 from ..kering import (Kinds, Ilks, versify,
                     Version,  Vrsn_1_0, Vrsn_2_0,
@@ -20,7 +21,7 @@ from ..kering import (Kinds, Ilks, versify,
                     ValidationError, OutOfOrderError,
                     LikelyDuplicitousError, MissingEntryError, MissingAnchorError,
                     UntrustedKeyStateSource,UnverifiedReplyError,
-                    OutOfOrderTxnStateError, MissingRegistryError, smell)
+                    OutOfOrderTxnStateError, MissingRegistryError, LocalityError, smell)
 
 from ..core import (Salter, SealEvent, SealSource,
                     TraitDex, MtrDex, ample, verifySigs,
@@ -829,7 +830,7 @@ class Tever:
             raise ValueError("Missing required arguments. Need state or serder")
 
         self.reger = reger if reger is not None else Reger()
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else decking.Cues()
 
         self.db = db if db is not None else Baser(reopen=True)
         self.local = True if local else False
@@ -1587,7 +1588,13 @@ class Tevery:
         self.reger = reger if reger is not None else Reger()
         self.local = True if local else False  # local vs nonlocal restrictions
         self.lax = True if lax else False
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else decking.Cues()
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.reger, "scribe", None)
+
 
     @property
     def tevers(self):
@@ -1607,6 +1614,7 @@ class Tevery:
 
         return self.reger.registries
 
+    @owned
     def processEvent(self, serder, seqner=None, saider=None, wigers=None, **kwa):
         """ Process one event serder with attached indexed signatures sigers
 
@@ -1637,12 +1645,12 @@ class Tevery:
         if not self.lax:
             if self.local:
                 if regk not in self.registries:  # nonlocal event when in local mode
-                    raise ValueError("Nonlocal event regk={} when local mode for registries={}."
-                                     "".format(regk, self.registries))
+                    raise LocalityError("Nonlocal event regk={} when local mode for registries={}."
+                                        "".format(regk, self.registries))
             else:
                 if regk in self.registries:  # local event when not in local mode
-                    raise ValueError("Local event regk={} when nonlocal mode."
-                                     "".format(regk))
+                    raise LocalityError("Local event regk={} when nonlocal mode."
+                                        "".format(regk))
 
         if regk not in self.tevers:  # first seen for this registry
             if ilk in [Ilks.vcp]:
@@ -1708,6 +1716,7 @@ class Tevery:
                 logger.debug("TEL Event Body=\n%s\n", serder.pretty())
                 raise LikelyDuplicitousError(msg)
 
+    @owned
     def processQuery(self, serder, source=None, sigers=None, cigars=None, **kwa):
         """ Process TEL query event message (qry)
 
@@ -1773,6 +1782,7 @@ class Tevery:
         router.addRoute("/tsn/registry/{aid}", self, suffix="RegistryTxnState")
         router.addRoute("/tsn/credential/{aid}", self, suffix="CredentialTxnState")
 
+    @owned
     def processReplyRegistryTxnState(self, *, serder, diger, route, cigars=None, tsgs=None, **kwargs):
         """ Process one reply message for key state = /tsn/registry
 
@@ -1912,6 +1922,7 @@ class Tevery:
         self.reger.txnsb.updateReply(aid=aid, serder=serder, diger=tdiger, dater=dater)
         self.cues.append(dict(kin="txnStateSaved", record=rsr))
 
+    @owned
     def processReplyCredentialTxnState(self, *, serder, diger, route, cigars=None, tsgs=None, **kwargs):
         """ Process one reply message for key state = /tsn/registry
 
@@ -2076,6 +2087,7 @@ class Tevery:
         else:
             raise ValidationError("invalid ilk {} for tevery event = {}".format(ilk, serder.ked))
 
+    @owned
     def escrowOOEvent(self, serder, seqner, saider):
         """ Escrow out-of-order TEL events.
 
@@ -2099,6 +2111,7 @@ class Tevery:
         logger.debug("Tever state: Escrowed our of order TEL event "
                      "event = %s", serder.ked)
 
+    @owned
     def processEscrows(self):
         """ Loop through escrows and process and events that may now be finalized"""
 
@@ -2122,6 +2135,7 @@ class Tevery:
             else:
                 logger.error("Tevery escrow process error: %s", ex.args[0])
 
+    @owned
     def processEscrowOutOfOrders(self):
         """ Loop through out of order escrow:
 
@@ -2139,7 +2153,7 @@ class Tevery:
                 traw = self.reger.tvts.get(keys=dgkey)
                 if traw is None:
                     # no event so raise ValidationError which unescrows below
-                    msg = f"OOO Missing escrowed event at dig = {bytes(digb).decode()}"
+                    msg = f"OOO Missing escrowed event at dig = {digb}"
                     logger.info("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
 
@@ -2149,13 +2163,16 @@ class Tevery:
 
                 couple = self.reger.ancs.get(keys=dgkey)
                 if couple is None:
-                    msg = f"OOO Missing escrowed anchor at dig = {bytes(digb).decode()}"
+                    msg = f"OOO Missing escrowed anchor at dig = {digb}"
                     logger.info("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
                 number, diger = couple
                 seqner = Seqner(sn=number.num)
 
                 self.processEvent(serder=tserder, seqner=seqner, saider=diger, wigers=bigers)
+
+            except LocalityError:
+                continue  # another Tevery, such as that of a Regery, processes it
 
             except OutOfOrderError as ex:
                 # still waiting on missing prior event to validate
@@ -2179,6 +2196,7 @@ class Tevery:
                 logger.info("Tevery OOO unescrow succeeded in valid event: said=%s", tserder.said)
                 logger.debug("Event=\n%s\n", tserder.pretty())
 
+    @owned
     def processEscrowAnchorless(self):
         """ Process escrow of TEL events received before the anchoring KEL event.
 
@@ -2196,7 +2214,7 @@ class Tevery:
                 traw = self.reger.tvts.get(keys=dgkey)
                 if traw is None:
                     # no event so raise ValidationError which unescrows below
-                    msg = f"ANC Missing escrowed event at dig = {bytes(digb).decode()}"
+                    msg = f"ANC Missing escrowed event at dig = {digb}"
                     logger.trace("Tevery unescrow error: %s", msg)
                     raise ValidationError(msg)
 
@@ -2206,13 +2224,16 @@ class Tevery:
 
                 couple = self.reger.ancs.get(keys=dgkey)
                 if couple is None:
-                    msg = f"ANC Missing escrowed anchor at dig = {bytes(digb).decode()}"
+                    msg = f"ANC Missing escrowed anchor at dig = {digb}"
                     logger.trace("Tevery unescrow error: %s", msg)
                     raise MissingAnchorError(msg)
                 number, diger = couple
                 seqner = Seqner(sn=number.num)
 
                 self.processEvent(serder=tserder, seqner=seqner, saider=diger, wigers=bigers)
+
+            except LocalityError:
+                continue  # another Tevery, such as that of a Regery, processes it
 
             except MissingAnchorError as ex:
                 # still waiting on missing prior event to validate
@@ -2409,6 +2430,7 @@ class Reger(LMDBer):
         self._tevers.db = kwa.get("db", self)
 
         super(Reger, self).__init__(headDirPath=headDirPath, reopen=reopen, **kwa)
+        self.master = kwa.get("db")
 
 
     @property

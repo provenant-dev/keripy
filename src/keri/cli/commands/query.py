@@ -4,17 +4,17 @@ keri.kli.commands module
 
 """
 import argparse
-import datetime
 import json
 
-from hio.base import doing
-from hio.help import decking, ogler
+import pykka
 
-from ..common import Parsery, printExternal, setupHby, parseVersion
+from ...help import ogler
 
-from ...app import MailboxDirector, HaberyDoer, QueryDoer, AnchorQuerier
+from ..common import Parsery, printExternal, setupHby, parseVersion, closing
+
+from ...app import MailboxDirector, AnchorQuerier, KeyStateNoticer
 from ...kering import Kinds
-from ...help import helping
+from ...help import Cues
 
 
 logger = ogler.getLogger()
@@ -30,75 +30,43 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def query(args):
-    name = args.name
-
-    qryDoer = LaunchDoer(name=name, alias=args.alias, base=args.base, bran=args.bran, pre=args.prefix,
-                         anchor=args.anchor, version=args.version)
-    return [qryDoer]
+    """ Command line handler for querying the KEL of an identifier """
+    launch(name=args.name, alias=args.alias, base=args.base, bran=args.bran, pre=args.prefix,
+           anchor=args.anchor, version=args.version)
 
 
-class LaunchDoer(doing.DoDoer):
+def launch(name, alias, base, bran, pre, anchor, version=None):
+    """ Query witnesses for a KEL, wait at most 20 seconds and print the resulting key state
 
-    def __init__(self, name, alias, base, bran, pre, anchor, version=None, **kwa):
-        doers = []
-        self.version = version
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        hab = self.hby.habByName(alias)
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier that asks
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        pre (str): qb64 identifier prefix to query
+        anchor (str|None): path of JSON file with a seal to look for in the KEL
+        version (Versionage|None): protocol version of messages
+    """
+    kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
 
-        self.hab = hab
-        self.logs = decking.Deck()
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        hab = hby.habByName(alias)
+        cues = Cues()  # of key state notices
+        MailboxDirector.start(hby=hby, topics=["/replay", "/receipt", "/reply"], cues=cues, **kwa)
 
-        self.pre = pre
-        self.anchor = anchor
-        self.loaded = False
-        if version is not None:
-            self.mbd = MailboxDirector(hby=self.hby, topics=["/replay", "/receipt", "/reply"],
-                                       version=version, gvrsn=version, kind=Kinds.json)
+        if anchor is not None:
+            with open(anchor) as f:
+                seal = json.load(f)
+            print(f"Checking for anchor {seal}...")
+            querier = AnchorQuerier.start(hby=hby, hab=hab, pre=pre, anchor=seal, **kwa)
         else:
-            self.mbd = MailboxDirector(hby=self.hby, topics=["/replay", "/receipt", "/reply"])
-        doers.extend([self.hbyDoer, self.mbd])
+            print("Checking for updates...")
+            querier = KeyStateNoticer.start(hby=hby, hab=hab, pre=pre, cues=cues, **kwa)
 
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.queryDo)])
-        super(LaunchDoer, self).__init__(doers=doers, **kwa)
+        try:
+            querier.proxy().query().get(timeout=20.0)
+        except pykka.Timeout:
+            pass  # print what is known
 
-    def queryDo(self, tymth, tock=0.0, **opts):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-        Usage:
-            add result of doify on this method to doers list
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        end = helping.nowUTC() + datetime.timedelta(seconds=20)
-        kwa = dict(version=self.version, gvrsn=self.version, kind=Kinds.json) if self.version is not None else {}
-
-        if self.anchor is not None:
-            f = open(self.anchor)
-            anchor = json.load(f)
-            print(f"Checking for anchor {anchor}...")
-            doer = AnchorQuerier(hby=self.hby, hab=self.hab, pre=self.pre, anchor=anchor, **kwa)
-        else:
-            print(f"Checking for updates...")
-            doer = QueryDoer(hby=self.hby, hab=self.hab, pre=self.pre, kvy=self.mbd.kvy, **kwa)
-
-        self.extend([doer])
-
-        while helping.nowUTC() < end:
-            if doer.done:
-                break
-            yield 1.0
-
-        self.remove([doer])
         print("\n")
-
-        printExternal(self.hby, self.pre)
-
-        self.remove(self.toRemove)
-
-        return
+        printExternal(hby, pre)

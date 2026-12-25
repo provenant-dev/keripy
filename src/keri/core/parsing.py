@@ -11,7 +11,8 @@ from dataclasses import dataclass, field, astuple, asdict
 from collections import deque, namedtuple
 from base64 import urlsafe_b64encode as encodeB64
 
-from hio.help import ogler
+from ..help import ogler
+from ..acting import owned
 
 from ..kering import (Colds, sniff, Vrsn_2_0, Ilks,
                       UnexpectedCountCodeError, MaterialError, ValidationError,
@@ -30,6 +31,15 @@ from .structing import (Structor, SealSource, SealEvent, SealKind,
                         TabToClans, TCastDom)
 
 logger = ogler.getLogger()
+
+
+class StreamPause(BaseException):
+    """The message at the front of the stream is incomplete and more bytes may
+    still arrive. Internal to Parser, whose public methods never raise it, except
+    for .extractMsg and .extractGroup when called unframed or live.
+
+    Not an Exception because it reports no error, so the handlers that log and
+    drop bad messages must not catch it."""
 
 
 # ToDo  ptds pathed material couples currently just returns bytes as CESR substream
@@ -216,10 +226,19 @@ class Parser:
         self.vry = vry
         self.local = True if local else False
 
+        self._live = False  # True while extracting top level of live stream
         self._genus = GenDex.KERI  # only supports KERI
         self.version = version  # provided version may be earlier than supported version
         # version sets  .methods, .codes, .sucodes, and .mucodes
 
+
+    @property
+    def scribe(self):
+        """Scribe of the databases that this parser's processors change if any"""
+        for processor in (self.kvy, self.tvy, self.exc, self.rvy, self.vry):
+            if (scribe := getattr(processor, "scribe", None)) is not None:
+                return scribe
+        return None
 
     @property
     def genus(self):
@@ -323,45 +342,41 @@ class Parser:
 
 
     def _extractor(self, ims, klas, cold=Colds.txt, abort=False, strip=True):
-        """Returns generator to extract and return instance of klas from input
-        message stream, ims, given stream state, cold, is txt or bny.
-        If wait is True then yield when not enough bytes in stream otherwise
-        raise ShortageError
+        """Extract and return instance of klas from input message stream, ims,
+        given stream state, cold, is txt or bny.
         Inits klas from ims using qb64b or qb2 parameter based on cold.
-        Yields if not enough bytes in ims to fill out klas instance.
 
         Parameters:
             ims (bytearray): input message stream (must be strippable)
             klas (Serder | Counter | Matter | Indexer): subclass that is parsable
             cold (Coldage): instance str value
-            abort (bool): True means abort if bad pipelined frame Shortage
-                False means do not abort if Shortage just wait for more
+            abort (bool): True means the full frame was already collected so a
+                    shortage is an error, raises ShortageError
+                False means more of the stream may still arrive, raises
+                    StreamPause
             strip (bool): True means strip extracted instance from ims
-                False means do not strip, so can peek at stream
-
-        Usage:
-            yield from self._extractor(ims=ims, klas=Counter)"""
-        while True:
-            try:
-                if cold == Colds.txt:
-                    return klas(qb64b=ims, strip=strip, version=self.version)
-                elif cold == Colds.bny:
-                    return klas(qb2=ims, strip=strip, version=self.version)
-                else:
-                    raise ColdStartError(f"Invalid stream state {cold=}")
-            except ShortageError as ex:
-                if abort:  # pipelined pre-collects full frame before extracting
-                    raise  # bad pipelined frame so abort by raising error
-                yield
+                False means do not strip, so can peek at stream"""
+        try:
+            if cold == Colds.txt:
+                return klas(qb64b=ims, strip=strip, version=self.version)
+            elif cold == Colds.bny:
+                return klas(qb2=ims, strip=strip, version=self.version)
+            else:
+                raise ColdStartError(f"Invalid stream state {cold=}")
+        except ShortageError as ex:
+            if abort:  # pipelined pre-collects full frame before extracting
+                raise  # bad pipelined frame so abort by raising error
+            raise StreamPause() from ex
 
 
+    @owned
     def parse(self, ims=None, framed=None, piped=None, kvy=None, tvy=None,
               exc=None, rvy=None, vry=None, local=None, version=None,
               processive=True):
         """Processes all messages from incoming message stream, ims,
         when provided. Otherwise process messages from .ims
         Returns when ims is empty.
-        Convenience executor for .allParsatator when ims is not live, i.e. fixed
+        Use when ims is not live, i.e. fixed. For a live stream use .feed
 
         Parameters:
             ims (bytearray): incoming message stream. May contain one or more
@@ -388,31 +403,103 @@ class Parser:
             New Logic:
                 Attachments must all have counters so know if txt or bny format for
                 attachments. So even when framed==True must still have counters."""
-        local = local if local is not None else self.local
-        local = True if local else False
-
-        parsator = self.allParsator(ims=ims,
-                                    framed=framed,
-                                    piped=piped,
-                                    kvy=kvy,
-                                    tvy=tvy,
-                                    exc=exc,
-                                    rvy=rvy,
-                                    vry=vry,
-                                    local=local,
-                                    version=version,
-                                    processive=processive)
-
-        while True:
+        ims, kwa = self._defaults(ims=ims, framed=framed, piped=piped, kvy=kvy,
+                                  tvy=tvy, exc=exc, rvy=rvy, vry=vry, local=local)
+        result = None
+        while ims:  # only process until ims empty
             try:
-                next(parsator)
-            except StopIteration as ex:
-                result = ex.value
-                break
+                if (res := self._parseGroup(ims=ims, version=version,
+                                            processive=processive, **kwa)) is not None:
+                    result = res
+            except StreamPause:  # nothing more will arrive
+                logger.error("Parser incomplete message at end of stream")
+                del ims[:]
+        return result  # debug parsing when not processive
 
-        return result
+
+    @owned
+    def feed(self, data=b'', local=None, version=None):
+        """Append data to the live stream in .ims and process every message that
+        is now complete. Bytes of a message that is still incomplete stay at the
+        front of .ims until a later call supplies the rest.
+
+        An actor that receives a stream calls this once for each message of
+        bytes in its inbox, so there is no suspended parsing state between calls
+        other than the unprocessed bytes themselves.
+
+        Parameters:
+            data (bytes): newly arrived bytes, may split or join messages anywhere
+            local (bool): True means event source is local (protected) for validation
+                False means event source is remote (unprotected) for validation
+                None means use default .local
+            version (Versionage): default version of CESR to use
+                None means do not change default
+
+        Returns:
+            bool: True means stream fully consumed. False means an incomplete
+                message remains in .ims"""
+        self.ims.extend(data)
+        _, kwa = self._defaults(local=local)
+        while self.ims:
+            try:
+                self._parseGroup(ims=self.ims, version=version, live=True, **kwa)
+            except StreamPause:
+                return False
+        return True
 
 
+    def _defaults(self, ims=None, framed=None, piped=None, kvy=None, tvy=None,
+                  exc=None, rvy=None, vry=None, local=None):
+        """Returns duple (ims, kwa) with None replaced by instance attributes.
+        Converts ims to bytearray copy when not already a bytearray."""
+        if ims is not None:  # needs bytearray not bytes since deletes as processes
+            if not isinstance(ims, bytearray):
+                ims = bytearray(ims)  # so make bytearray copy
+        else:
+            ims = self.ims  # use instance attribute by default
+
+        local = local if local is not None else self.local
+        return (ims, dict(framed=framed if framed is not None else self.framed,
+                          piped=piped if piped is not None else self.piped,
+                          kvy=kvy if kvy is not None else self.kvy,
+                          tvy=tvy if tvy is not None else self.tvy,
+                          exc=exc if exc is not None else self.exc,
+                          rvy=rvy if rvy is not None else self.rvy,
+                          vry=vry if vry is not None else self.vry,
+                          local=True if local else False))
+
+
+    def _parseGroup(self, ims, **kwa):
+        """Extract and process from ims with .extractGroup, logging errors and
+        flushing the part of the stream that caused them."""
+        try:
+            return self.extractGroup(ims=ims, **kwa)
+
+        except SizedGroupError as ex:  # error inside sized group
+            # processOneIter already flushed group so do not flush stream
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.exception("Parser sized group error: %s", ex)
+            else:
+                logger.error("Parser sized group error: %s", ex)
+
+        except (ColdStartError, ExtractionError) as ex:  # some extraction error
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.exception("Parser msg extraction error: %s", ex)
+            else:
+                logger.error("Parser msg extraction error: %s", ex)
+            del ims[:]  # delete rest of stream to force cold restart
+
+        except (ValidationError, Exception) as ex:  # non Extraction Error
+            # Non extraction errors happen after successfully extracted from stream
+            # so we don't flush rest of stream just resume
+            if logger.isEnabledFor(logging.TRACE):
+                logger.exception("Parser msg non-extraction error: %s", ex)
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.error("Parser msg non-extraction error: %s", ex)
+        return None
+
+
+    @owned
     def parseOne(self, ims=None, framed=True, piped=False, kvy=None, tvy=None,
                  exc=None, rvy=None, vry=None, local=None, version=None,
                  processive=True):
@@ -446,30 +533,80 @@ class Parser:
             New Logic:
                 Attachments must all have counters so know if txt or bny format for
                 attachments. So even when framed==True must still have counters."""
+        if ims is not None:  # needs bytearray not bytes since deletes as processes
+            if not isinstance(ims, bytearray):
+                ims = bytearray(ims)  # so make bytearray copy
+        else:
+            ims = self.ims  # use instance attribute by default
+
+        framed = framed if framed is not None else self.framed
+        piped = piped if piped is not None else self.piped
+        kvy = kvy if kvy is not None else self.kvy
+        tvy = tvy if tvy is not None else self.tvy
+        exc = exc if exc is not None else self.exc
+        rvy = rvy if rvy is not None else self.rvy
+        vry = vry if vry is not None else self.vry
         local = local if local is not None else self.local
         local = True if local else False
 
-        parsator = self.onceParsator(ims=ims,
-                                     framed=framed,
-                                     piped=piped,
-                                     kvy=kvy,
-                                     tvy=tvy,
-                                     exc=exc,
-                                     rvy=rvy,
-                                     vry=vry,
-                                     local=local,
-                                     version=version,
-                                     processive=processive)
+        result = None
         while True:
             try:
-                next(parsator)
-            except StopIteration as ex:
-                result = ex.value
+                exts = self.extractMsg(ims=ims,
+                                                      framed=framed,
+                                                      piped=piped,
+                                                      local=local,
+                                                      version=version)
+
+            except SizedGroupError as ex:  # error inside sized group
+                # processOneIter already flushed group so do not flush stream
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.exception("Kevery sized group error: %s", ex)
+                else:
+                    logger.error("Kevery sized group error: %s", ex)
+
+            except (ColdStartError, ExtractionError, StreamPause, Exception) as ex:  # some extraction error
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.exception("Kevery msg extraction error: %s", ex)
+                else:
+                    logger.error("Kevery msg extraction error: %s", ex)
+                del ims[:]  # delete rest of stream to force cold restart
+
+            if processive:
+                try:
+                    result = self.msgProcess(exts=asdict(exts),
+                                            kvy=kvy,
+                                            tvy=tvy,
+                                            exc=exc,
+                                            rvy=rvy,
+                                            vry=vry)
+
+                except (ValidationError, Exception) as ex:  # non Extraction Error
+                    # Non extraction errors happen after successfully extracted from stream
+                    # so we don't flush rest of stream just resume
+                    if logger.isEnabledFor(logging.TRACE):
+                        logger.exception("Kevery msg non-extraction error: %s", ex)
+                    if logger.isEnabledFor(logging.DEBUG):
+                        logger.error("Kevery msg non-extraction error: %s", ex)
+
+                # Not a finally block. These two statements are unconditional work that
+                # follows the try, not cleanup: the except above already catches every
+                # Exception, so the Exception and success paths both reach here either way.
+                # In a finally, the break silently discards anything still propagating --
+                # which for a BaseException that except Exception does not catch
+                # (KeyboardInterrupt, SystemExit) meant an
+                # interrupted parse returned result=True and reported success. Python 3.14
+                # warns on this (PEP 765) and a later version makes it an error.
+                result = True
+                break
+            else:
+                result = exts
                 break
 
         return result
 
 
+    @owned
     def parseOneBare(self, ims=None, framed=True, piped=False, kvy=None,
                      tvy=None, exc=None, rvy=None, vry=None, local=None,
                      version=None, processive=True):
@@ -531,9 +668,8 @@ class Parser:
         ims is consumed in place only when it is a bytearray. Any other type
         is copied first, so resuming requires passing a bytearray.
 
-        With framed False a short msg waits for more bytes by looping, which
-        for a stream already in hand never ends. Keep the default framed=True
-        for such a stream.
+        The stream is in hand so a short msg is an error whether or not framed.
+        Use .feed for a live stream.
 
         Parameters:
             ims (bytearray): serialized incoming message stream.
@@ -573,21 +709,18 @@ class Parser:
         local = local if local is not None else self.local
         local = True if local else False
 
-        parsator = self._extractMsg(ims=ims,
+        try:
+            exts = self._extractMsg(ims=ims,
                                     framed=framed,
                                     piped=piped,
                                     local=local,
                                     version=version,
                                     narrow=True)
-        try:
-            while True:
-                try:
-                    next(parsator)
-                except StopIteration as ex:
-                    exts = ex.value
-                    break
         except TopLevelStreamError as ex:  # not descending, so report it
             raise ExtractionError from ex
+        except StreamPause as ex:  # stream in hand so nothing more will arrive
+            raise ExtractionError from (ex.__cause__ or
+                    ShortageError("Incomplete message at end of stream"))
 
         if not processive:
             return exts
@@ -601,12 +734,12 @@ class Parser:
         return True
 
 
-    def allParsator(self, ims=None, framed=None, piped=None, kvy=None,
+    def extractGroup(self, ims=None, framed=True, piped=False, kvy=None,
                     tvy=None, exc=None, rvy=None, vry=None, local=None,
-                    version=None, processive=True):
-        """Returns generator to parse all messages from incoming message stream,
-        ims until ims is exhausted (empty) then returns.
-        Generator completes as soon as ims is empty.
+                    version=None, processive=True, live=False):
+        """Parse nested GenericGroups whose outermost nesting appears at the
+        top-level of an incoming message stream.
+
         If ims not provided then parse messages from .ims
 
         Parameters:
@@ -630,296 +763,10 @@ class Parser:
             processive (bool): True means process messages as they are parsed
                 False means do not process parse only, useful for
                     testing and debugging
-
-
-            New Logic:
-                Attachments must all have counters so know if txt or bny format for
-                attachments. So even when framed==True must still have counters."""
-        if ims is not None:  # needs bytearray not bytes since deletes as processes
-            if not isinstance(ims, bytearray):
-                ims = bytearray(ims)  # so make bytearray copy
-        else:
-            ims = self.ims  # use instance attribute by default
-
-        framed = framed if framed is not None else self.framed
-        piped = piped if piped is not None else self.piped
-        kvy = kvy if kvy is not None else self.kvy
-        tvy = tvy if tvy is not None else self.tvy
-        exc = exc if exc is not None else self.exc
-        rvy = rvy if rvy is not None else self.rvy
-        vry = vry if vry is not None else self.vry
-        local = local if local is not None else self.local
-        local = True if local else False
-
-        result = None
-        while ims:  # only process until ims empty (differs here from parsator)
-            try:
-                result = yield from self.groupParsator(ims=ims,
-                                                        framed=framed,
-                                                        piped=piped,
-                                                        kvy=kvy,
-                                                        tvy=tvy,
-                                                        exc=exc,
-                                                        rvy=rvy,
-                                                        vry=vry,
-                                                        local=local,
-                                                        version=version,
-                                                        processive=processive)
-
-            except SizedGroupError as ex:  # error inside sized group
-                # processOneIter already flushed group so do not flush stream
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Parser sized group error: %s", ex)
-                else:
-                    logger.error("Parser sized group error: %s", ex)
-
-            except (ColdStartError, ExtractionError) as ex:  # some extraction error
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Parser msg extraction error: %s", ex)
-                else:
-                    logger.error("Parser msg extraction error: %s", ex)
-                del ims[:]  # delete rest of stream to force cold restart
-
-            except (ValidationError, Exception) as ex:  # non Extraction Error
-                # Non extraction errors happen after successfully extracted from stream
-                # so we don't flush rest of stream just resume
-                if logger.isEnabledFor(logging.TRACE):
-                    logger.exception("Parser msg non-extraction error: %s", ex)
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.error("Parser msg non-extraction error: %s", ex)
-            yield
-
-        return result  # debug parsing when not processive
-
-
-    def onceParsator(self, ims=None, framed=None, piped=None, kvy=None,
-                     tvy=None, exc=None, rvy=None, vry=None, local=None,
-                     version=None, processive=True):
-        """Returns generator to parse one message from incoming message stream, ims.
-        If ims not provided parse messages from .ims
-
-        Parameters:
-            ims (bytearray): incoming message stream. May contain one or more
-                sets each of a serialized message with attached cryptographic
-                material such as signatures or receipts.
-            framed (bool): True means ims contains only one frame of msg plus
-                counted attachments instead of stream with multiple messages
-            piped (bool): True means use pipeline processor to process
-                ims msgs when stream includes pipelineable count codes.
-            kvy (Kevery): route KERI KEL message types to this instance
-            tvy (Tevery): route TEL message types to this instance
-                exc (Exchanger) route EXN message types to this instance
-            rvy (Revery): reply (RPY) message handler
-            vry (Verfifier): credential verifier with wallet storage
-            local (bool): True means event source is local (protected) for validation
-                False means event source is remote (unprotected) for validation
-                None means use default .local
-            version (Versionage): default version of CESR to use
-                None means do not change default
-            processive (bool): True means process messages as they are parsed
-                False means do not process parse only, useful for
-                    testing and debugging
-
-
-            New Logic:
-                Attachments must all have counters so know if txt or bny format for
-                attachments. So even when framed==True must still have counters."""
-        if ims is not None:  # needs bytearray not bytes since deletes as processes
-            if not isinstance(ims, bytearray):
-                ims = bytearray(ims)  # so make bytearray copy
-        else:
-            ims = self.ims  # use instance attribute by default
-
-        framed = framed if framed is not None else self.framed
-        piped = piped if piped is not None else self.piped
-        kvy = kvy if kvy is not None else self.kvy
-        tvy = tvy if tvy is not None else self.tvy
-        exc = exc if exc is not None else self.exc
-        rvy = rvy if rvy is not None else self.rvy
-        vry = vry if vry is not None else self.vry
-        local = local if local is not None else self.local
-        local = True if local else False
-
-        result = None
-        while True:
-            try:
-                exts = yield from self.msgParsator(ims=ims,
-                                                      framed=framed,
-                                                      piped=piped,
-                                                      local=local,
-                                                      version=version)
-
-            except SizedGroupError as ex:  # error inside sized group
-                # processOneIter already flushed group so do not flush stream
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Kevery sized group error: %s", ex)
-                else:
-                    logger.error("Kevery sized group error: %s", ex)
-
-            except (ColdStartError, ExtractionError, Exception) as ex:  # some extraction error
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Kevery msg extraction error: %s", ex)
-                else:
-                    logger.error("Kevery msg extraction error: %s", ex)
-                del ims[:]  # delete rest of stream to force cold restart
-
-            if processive:
-                try:
-                    result = self.msgProcess(exts=asdict(exts),
-                                            kvy=kvy,
-                                            tvy=tvy,
-                                            exc=exc,
-                                            rvy=rvy,
-                                            vry=vry)
-
-                except (ValidationError, Exception) as ex:  # non Extraction Error
-                    # Non extraction errors happen after successfully extracted from stream
-                    # so we don't flush rest of stream just resume
-                    if logger.isEnabledFor(logging.TRACE):
-                        logger.exception("Kevery msg non-extraction error: %s", ex)
-                    if logger.isEnabledFor(logging.DEBUG):
-                        logger.error("Kevery msg non-extraction error: %s", ex)
-
-                # Not a finally block. These two statements are unconditional work that
-                # follows the try, not cleanup: the except above already catches every
-                # Exception, so the Exception and success paths both reach here either way.
-                # In a finally, the break silently discards anything still propagating --
-                # which for a BaseException that except Exception does not catch
-                # (KeyboardInterrupt, SystemExit, asyncio.CancelledError) meant an
-                # interrupted parse returned result=True and reported success. Python 3.14
-                # warns on this (PEP 765) and a later version makes it an error.
-                result = True
-                break
-            else:
-                result = exts
-                break
-
-        return result
-
-
-    def parsator(self, ims=None, framed=None, piped=None, kvy=None, tvy=None,
-                 exc=None, rvy=None, vry=None, local=None, version=None,
-                 processive=True):
-        """Returns generator to continually parse messages from incoming message
-        stream, ims. Empty yields when ims is emply. Does not return.
-        Useful for always running servers.
-        One yield from per each message if any.
-        Continually yields while ims is empty, i.e. does not return.
-        If ims not provided then parse messages from .ims
-
-        Parameters:
-            ims (bytearray): incoming message stream. May contain one or more
-                sets each of a serialized message with attached cryptographic
-                material such as signatures or receipts.
-            framed (bool): True means ims contains only one frame of msg plus
-                counted attachments instead of stream with multiple messages
-            piped (bool): True means use pipeline processor to process
-                ims msgs when stream includes pipelineable count codes.
-            kvy (Kevery): route KERI KEL message types to this instance
-            tvy (Tevery): route TEL message types to this instance
-                exc (Exchanger) route EXN message types to this instance
-            rvy (Revery): reply (RPY) message handler
-            vry (Verifier): credential processor
-            local (bool): True means event source is local (protected) for validation
-                False means event source is remote (unprotected) for validation
-                None means use default .local
-            version (Versionage): default version of CESR to use
-                None means do not change default
-            processive (bool): True means process messages as they are parsed
-                False means do not process parse only, useful for
-                    testing and debugging
-
-
-            New Logic:
-                Attachments must all have counters so know if txt or bny format for
-                attachments. So even when framed==True must still have counters."""
-        if ims is not None:  # needs bytearray not bytes since deletes as processes
-            if not isinstance(ims, bytearray):
-                ims = bytearray(ims)  # so make bytearray copy
-        else:
-            ims = self.ims  # use instance attribute by default
-
-        framed = framed if framed is not None else self.framed
-        piped = piped if piped is not None else self.piped
-        kvy = kvy if kvy is not None else self.kvy
-        tvy = tvy if tvy is not None else self.tvy
-        exc = exc if exc is not None else self.exc
-        rvy = rvy if rvy is not None else self.rvy
-        vry = vry if vry is not None else self.vry
-        local = local if local is not None else self.local
-        local = True if local else False
-
-        result = None
-        while True:  # continuous stream processing (differs here from allParsator)
-            try:
-                result = yield from self.groupParsator(ims=ims,
-                                                   framed=framed,
-                                                   piped=piped,
-                                                   kvy=kvy,
-                                                   tvy=tvy,
-                                                   exc=exc,
-                                                   rvy=rvy,
-                                                   vry=vry,
-                                                   local=local,
-                                                   version=version,
-                                                   processive=processive)
-
-
-            except SizedGroupError as ex:  # error inside sized group
-                # processOneIter already flushed group so do not flush stream
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Parser sized group error: %s", ex)
-                else:
-                    logger.error("Parser sized group error: %s", ex)
-
-            except (ColdStartError, ExtractionError) as ex:  # some extraction error
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.exception("Parser msg extraction error: %s", ex)
-                else:
-                    logger.error("Parser msg extraction error: %s", ex)
-                del ims[:]  # delete rest of stream to force cold restart
-
-            except (ValidationError, Exception) as ex:  # non Extraction Error
-                # Non extraction errors happen after successfully extracted from stream
-                # so we don't flush rest of stream just resume
-                if logger.isEnabledFor(logging.TRACE):
-                    logger.exception("Parser msg non-extraction error: %s", ex)
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.error("Parser msg non-extraction error: %s", ex)
-            yield
-
-        return result  # should never return
-
-
-    def groupParsator(self, ims=None, framed=True, piped=False, kvy=None,
-                    tvy=None, exc=None, rvy=None, vry=None, local=None,
-                    version=None, processive=True):
-        """Returns generator to parse nested GenericGroups whose outermost nesting
-        appears at the top-level of an incoming message stream.
-
-        If ims not provided then parse messages from .ims
-
-        Parameters:
-            ims (bytearray): of incoming message stream. May contain one or more
-                sets each of a serialized message with attached cryptographic
-                material such as signatures or receipts.
-            framed (bool): True means ims contains only one frame of msg plus
-                counted attachments instead of stream with multiple messages
-            piped (bool): True means use pipeline processor to process
-                ims msgs when stream includes pipelineable count codes.
-            kvy (Kevery): route KERI KEL message types to this instance
-            tvy (Tevery): route TEL message types to this instance
-                exc (Exchanger) route EXN message types to this instance
-            rvy (Revery): reply (RPY) message handler
-            vry (Verfifier): credential verifier with wallet storage
-            local (bool): True means event source is local (protected) for validation
-                False means event source is remote (unprotected) for validation
-                None means use default .local
-            version (Versionage): default version of CESR to use
-                None means do not change default
-            processive (bool): True means process messages as they are parsed
-                False means do not process parse only, useful for
-                    testing and debugging"""
+            live (bool): True means more of the stream may arrive later. When
+                    the message at the front of ims is incomplete, ims is
+                    restored to the start of that message and StreamPause raised.
+                False means ims holds all there is."""
         if ims is None:
             ims = self.ims
 
@@ -933,6 +780,8 @@ class Parser:
         eggs = None  # used in preflused error
         result = None
         results = []
+        mark = None  # copy of live stream from start of current message
+        marked = self.version
         try:
             while True:  # process stream until done
                 while not ims and stack:  # happens when ascending (un-nesting)
@@ -942,10 +791,14 @@ class Parser:
                 if not ims:  # no stream
                     break
 
+                self._live = live and not stack
+                if self._live:
+                    mark, marked = bytes(ims), self.version
+
                 # check front of stream for GenericGroup to nest down
                 cold = sniff(ims)  # check front of stream
                 if cold != Colds.msg:  # peek for generic group at front of ims
-                    ctr = yield from self._extractor(ims=ims,
+                    ctr = self._extractor(ims=ims,
                                                      klas=Counter,
                                                      cold=cold,
                                                      abort=framed,
@@ -956,14 +809,14 @@ class Parser:
                         del ims[:ctr.byteSize(cold=cold)]  # consume ctr itself
                         # compute enclosing generic group size based on txt or bny
                         eggs = ctr.byteCount(cold=cold)
-                        while len(ims) < eggs and not framed:  # framed already in ims
-                            yield
+                        if len(ims) < eggs and (self._live or not framed):  # framed already in ims
+                            raise StreamPause()
 
                         eims = ims[:eggs]  # copy out substream enclosed attachments
                         del ims[:eggs]  # strip off from ims
 
                         # peek for version code at front of eims
-                        ctr = yield from self._extractor(ims=eims,
+                        ctr = self._extractor(ims=eims,
                                                         klas=Counter,
                                                         cold=cold,
                                                         abort=framed,
@@ -981,6 +834,7 @@ class Parser:
                         ims = eims  # replace ims to nest down one level
                         # top-level nested generics enclose messages plus attachments
                         framed = True
+                        self._live = False  # nested so whole group is in hand
 
                         if piped:
                             pass  # pass extracted ims to pipeline processor
@@ -990,7 +844,7 @@ class Parser:
 
                 # extract substream at current nesting level
                 try:
-                    exts = yield from self._extractMsg(ims=ims,
+                    exts = self._extractMsg(ims=ims,
                                                        framed=framed,
                                                        piped=piped,
                                                        local=local,
@@ -1018,10 +872,10 @@ class Parser:
                         # from stream so we drop extraction without flushing rest
                         # of stream but resume extracting next message.
                         if logger.isEnabledFor(logging.TRACE):
-                            logger.exception("GroupParsator error post extraction of"
+                            logger.exception("Parser group error post extraction of"
                                              "msg+atc : %s", ex)
                         if logger.isEnabledFor(logging.DEBUG):
-                            logger.error("GroupParsator error post extraction of "
+                            logger.error("Parser group error post extraction of "
                                          "msg+atc : %s", ex)
 
                         continue
@@ -1029,12 +883,26 @@ class Parser:
                     results.append(exts)
 
 
+        except StreamPause as ex:
+            if stack:  # nested group is whole so shortage inside it is an error
+                raise SizedGroupError(f"Shortage inside generic group of "
+                                      f"size={eggs}") from ex
+            if live:
+                ims[:] = mark
+                self.version = marked
+            raise
+
         except ExtractionError as ex:  # maybe this needs to be more granular
+            if self._live and isinstance(ex.__cause__, ShortageError):
+                ims[:] = mark
+                self.version = marked
+                raise StreamPause() from ex
+
             if logger.isEnabledFor(logging.TRACE):
-                logger.exception("GroupParsator error during extraction"
+                logger.exception("Parser group error during extraction"
                                              " of msg+atc : %s", ex)
             if logger.isEnabledFor(logging.DEBUG):
-                logger.error("GroupParsator error during extraction of "
+                logger.error("Parser group error during extraction of "
                                          "msg+atc : %s", ex)
             if eggs is not None:  # extracted enclosed message group is preflushed
                 raise SizedGroupError(f"Error processing generic group"
@@ -1042,6 +910,7 @@ class Parser:
             raise  # no enclosing message group so can't preflush, must flush stream
 
         finally:  # restore version at top level
+            self._live = False
             while stack:  # when tail end of group has validation error
                 svrsn, _ = stack.pop()
                 if svrsn:
@@ -1050,13 +919,13 @@ class Parser:
 
 
     def _extractMsg(self, ims, framed, piped, local, version, narrow=False):
-        """Returns generator that extracts one msg plus attachments from ims via
-        .msgParsator and returns it, shifting a failure to ExtractionError with
+        """Extracts one msg plus attachments from ims via .extractMsg and
+        returns it, shifting a failure to ExtractionError with
         the original on __cause__. The one extraction step shared by
-        .groupParsator and .parseOneBare, each of which applies its own policy
-        to what this raises. Use `yield from` to call.
+        .extractGroup and .parseOneBare, each of which applies its own policy
+        to what this raises.
 
-        TopLevelStreamError is raised as itself so .groupParsator can nest down
+        TopLevelStreamError is raised as itself so .extractGroup can nest down
         into the generic group that caused it.
 
         Parameters:
@@ -1071,10 +940,10 @@ class Parser:
                 ExtractionError and ValidationError, and let any other error
                 propagate unchanged, so that a bug is not mistaken for bad
                 input. See ref/ErrorHandling.md
-                False means shift every Exception, as .groupParsator has
+                False means shift every Exception, as .extractGroup has
         """
         try:
-            exts = yield from self.msgParsator(ims=ims,
+            exts = self.extractMsg(ims=ims,
                                                framed=framed,
                                                piped=piped,
                                                local=local,
@@ -1090,21 +959,15 @@ class Parser:
         return exts
 
 
-    def msgParsator(self, ims=None, framed=True, piped=False, local=None,
+    def extractMsg(self, ims=None, framed=True, piped=False, local=None,
                        version=None):
-        """Returns generator that upon each iteration extracts and parses msg
-        with attached crypto material (signature etc) from incoming message
-        stream, ims. Upon completion returns extracted parsed msg substream as
-        dictionary where substream is msg plus attachments which attachments
-        may include nested (embedded) msg substreams. Use `yield from`` to call.
-        This enables msgParsator to `yield` while waiting for input from ims when
-        not framed and then eventually the `yield from` completes by returning
-        dict of parsed msg substream
+        """Extracts one msg with its attached crypto material (signatures etc)
+        from incoming message stream, ims. The attachments may include nested
+        (embedded) msg substreams.
 
         Uses .ims when ims is not provided.
 
-        Iterator yields when not enough bytes in ims to finish one msg plus
-        attachments. Returns (which raises StopIteration) when finished.
+        Raises StreamPause when not framed and ims ends before the msg does.
 
         Returns:
             exts (dict): parsed msg+attachments substream. Result is suitable
@@ -1174,8 +1037,8 @@ class Parser:
 
 
         try:
-            while not ims and not framed:
-                yield
+            if not ims and not framed:
+                raise StreamPause()
 
             emgs = None  # size of enclosing message group if any when is not None
             ctr = None  # no counter to process when not None then extracted need to process
@@ -1186,7 +1049,7 @@ class Parser:
             # version counter should work for parsing stream genus version
             cold = sniff(ims)  # front of top level of this substream
             if cold != Colds.msg:  # counter found so peek at it
-                ctr = yield from self._extractor(ims=ims,
+                ctr = self._extractor(ims=ims,
                                                  klas=Counter,
                                                  cold=cold,
                                                  abort=framed,
@@ -1202,7 +1065,7 @@ class Parser:
             # check for BodyWithAttachmentGroup or non-native message or native message groups
             cold = sniff(ims)  # front of top level of this substream
             if cold != Colds.msg:  # counter found so peek at it
-                ctr = yield from self._extractor(ims=ims,
+                ctr = self._extractor(ims=ims,
                                          klas=Counter,
                                          cold=cold,
                                          abort=framed,
@@ -1213,13 +1076,14 @@ class Parser:
                     del ims[:ctr.byteSize(cold=cold)]  # consume ctr itself
                     # compute enclosing group size based on txt or bny
                     emgs = ctr.byteCount(cold=cold)
-                    while len(ims) < emgs and not framed:  # framed already in ims
-                        yield
+                    if len(ims) < emgs and (self._live or not framed):  # framed already in ims
+                        raise StreamPause()
 
                     eims = ims[:emgs]  # copy out substream enclosed attachments
                     del ims[:emgs]  # strip off from ims
                     ims = eims  # replace since message group includes attachments
                     framed = True  # since includes attachments so pre-extracted
+                    self._live = False  # whole group in hand
                     enclosed = True  # attachments enclosed in group
 
                     if piped:
@@ -1227,7 +1091,7 @@ class Parser:
                         return
 
                     # peek for version
-                    ctr = yield from self._extractor(ims=ims,
+                    ctr = self._extractor(ims=ims,
                                                      klas=Counter,
                                                      cold=cold,
                                                      abort=framed,
@@ -1238,7 +1102,7 @@ class Parser:
                         verstack.append(self.version)  # push current onto stack
                         self.version = Counter.b64ToVer(ctr.countToB64(l=3))
                         # peek at next counter either native or non-native msg group
-                        ctr = yield from self._extractor(ims=ims,
+                        ctr = self._extractor(ims=ims,
                                                         klas=Counter,
                                                         cold=cold,
                                                         abort=framed,
@@ -1249,7 +1113,7 @@ class Parser:
                                  self.mucodes.BigNonNativeBodyGroup)):
                     del ims[:ctr.byteSize(cold=cold)]  # consume ctr itself
                     # process non-native message group with texter
-                    texter = yield from self._extractor(ims=ims,
+                    texter = self._extractor(ims=ims,
                                                         klas=Texter,
                                                         cold=cold,
                                                         abort=framed)
@@ -1263,8 +1127,8 @@ class Parser:
                     cbs = ctr.byteSize(cold=cold)  # counter size of counter itself
                     fmgs = ctr.byteCount(cold=cold)  # fixed body content size
                     size = cbs + fmgs  # size of ctr and its content
-                    while len(ims) < size and not framed:  # framed already in ims
-                        yield  # until full ctr and its content in ims
+                    if len(ims) < size and (self._live or not framed):  # framed already in ims
+                        raise StreamPause()  # until full ctr and its content in ims
 
                     fims = ims[:size]  # copy out ctr and its content
                     del ims[:size]  # strip off from ims
@@ -1287,8 +1151,8 @@ class Parser:
                     cbs = ctr.byteSize(cold=cold)  # counter size of counter itself
                     mmgs = ctr.byteCount(cold=cold)  # fixed body group size
                     size = cbs + mmgs
-                    while len(ims) < size and not framed:  # framed already in ims
-                        yield  # until full ctr and its content in ims
+                    if len(ims) < size and (self._live or not framed):  # framed already in ims
+                        raise StreamPause()  # until full ctr and its content in ims
 
                     mims = ims[:size]  # copy out ctr and its content
                     del ims[:size]  # strip off from ims
@@ -1308,7 +1172,7 @@ class Parser:
 
                 elif (ctr.code in (self.sucodes.GenericGroup,
                                    self.sucodes.BigGenericGroup)):
-                    # throw back control to groupParsator to nest into new generic group
+                    # throw back control to extractGroup to nest into new generic group
                     raise TopLevelStreamError(f"Got GenericGroup so revisit.")
 
                 else:  # shouldn't be a counter of any other type here
@@ -1316,18 +1180,14 @@ class Parser:
                                                 f" got code={ctr.code}")
 
             else:   # Otherwise its JSON, CBOR, or MGPK message at top level
-                while True:  # extract, deserialize, and strip message from ims
-                    try:
-                        serder = serdery.reap(ims=ims,
-                                              genus=self.genus,
-                                              svrsn=self.version)
-                    except ShortageError as ex:  # need more bytes
-                        if framed:  # pre-extracted
-                            raise  # incomplete frame or group so abort by raising error
-                        yield
-                    else: # extracted and stripped successfully
-                        exts.serder = serder
-                        break  # break out of while loop
+                try:  # extract, deserialize, and strip message from ims
+                    exts.serder = serdery.reap(ims=ims,
+                                               genus=self.genus,
+                                               svrsn=self.version)
+                except ShortageError as ex:  # need more bytes
+                    if framed:  # pre-extracted
+                        raise  # incomplete frame or group so abort by raising error
+                    raise StreamPause() from ex
 
         except ExtractionError as ex:
             if emgs is not None:  # extracted enclosed message group is preflushed
@@ -1340,12 +1200,12 @@ class Parser:
         try:  # catch errors here to flush only counted part of stream
             # attachments must start with counter so know if txt or bny.
             # if no attachments MUST have at least empty AttachmentGroup
-            while not ims and not framed:  # framed has everything already
-                yield  # when not framed at least empty AttachmentGroup follows
+            if not ims and not framed:  # framed has everything already
+                raise StreamPause()  # when not framed at least empty AttachmentGroup follows
 
             cold = sniff(ims)
             if cold != Colds.msg:  # counter so peek at what it is
-                ctr = yield from self._extractor(ims=ims,
+                ctr = self._extractor(ims=ims,
                                                  klas=Counter,
                                                  cold=cold,
                                                  abort=framed,
@@ -1354,8 +1214,8 @@ class Parser:
                     del ims[:ctr.byteSize(cold=cold)]  # consume ctr itself
                     # compute enclosing attachment group size based on txt or bny
                     eags = ctr.byteCount(cold=cold)
-                    while len(ims) < eags and not framed:
-                        yield
+                    if len(ims) < eags and (self._live or not framed):
+                        raise StreamPause()
                     eims = ims[:eags]  # copy out substream enclosed attachments
                     del ims[:eags]  # strip off from ims consume contents from ims
                     ims = eims  # now just process substream as one counted frame
@@ -1366,7 +1226,7 @@ class Parser:
                         return
 
                     # peek for version change
-                    ctr = yield from self._extractor(ims=ims,
+                    ctr = self._extractor(ims=ims,
                                                      klas=Counter,
                                                      cold=cold,
                                                      abort=enclosed,
@@ -1379,7 +1239,7 @@ class Parser:
 
 
                 while True:  # iteratively process attachment counters in stride
-                    ctr = yield from self._extractor(ims=ims,
+                    ctr = self._extractor(ims=ims,
                                                      klas=Counter,
                                                      cold=cold,
                                                      abort=framed or enclosed,
@@ -1418,8 +1278,8 @@ class Parser:
                         cbs = ctr.byteSize(cold=cold)  # counter size of counter itself
                         fmgs = ctr.byteCount(cold=cold)  # fixed body content size
                         size = cbs + fmgs  # size of ctr and its content
-                        while len(ims) < size and not framed:  # framed already in ims
-                            yield  # until full ctr and its content in ims
+                        if len(ims) < size and (self._live or not framed):  # framed already in ims
+                            raise StreamPause()  # until full ctr and its content in ims
 
                         del ims[:size]  # strip ctr and its content from ims
 
@@ -1434,7 +1294,7 @@ class Parser:
 
                         # enclosed so group belongs to nested message substream
                         # extract as nested msg+atc and append to exts.nests
-                        subexts = yield from self.msgParsator(ims=ims,
+                        subexts = self.extractMsg(ims=ims,
                                                               framed=framed,
                                                               piped=piped,
                                                               local=local,
@@ -1446,7 +1306,7 @@ class Parser:
                         del ims[:ctr.byteSize(cold=cold)]  # consume ctr itself
 
                         try:
-                            yield from getattr(self, self.methods[ctr.name])(exts=exts,
+                            getattr(self, self.methods[ctr.name])(exts=exts,
                                 ims=ims, ctr=ctr, cold=cold, abort=(framed or enclosed))
                         except AttributeError as ex:
                             raise UnexpectedCountCodeError(f"Unsupported count"
@@ -1497,9 +1357,6 @@ class Parser:
         contexts in kvy, tvy,exc, rvy, and vry.
 
         Uses .ims when ims is not provided.
-
-        Iterator yields when not enough bytes in ims to finish one msg plus
-        attachments. Returns (which raises StopIteration) when finished.
 
         Parameters:
             exts (dict): parsed msg+attachments substream. Result is suitable
@@ -1719,7 +1576,7 @@ class Parser:
 
     # Group parse/extract methods for dispatch based on CESR version
     def _ControllerIdxSigs1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 ControllerIdxSigs group
+        """Extract CESRv1 ControllerIdxSigs group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1729,7 +1586,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -1737,7 +1594,7 @@ class Parser:
             sigers (list[Siger]): of indexed signature instances"""
         sigers = []
         for i in range(ctr.count):  # extract each attached signature
-            siger = yield from self._extractor(ims=ims,
+            siger = self._extractor(ims=ims,
                                                klas=Siger,
                                                cold=cold,
                                                abort=abort)
@@ -1750,7 +1607,7 @@ class Parser:
 
 
     def _ControllerIdxSigs2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 ControllerIdxSigs group
+        """Extract CESRv2 ControllerIdxSigs group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1760,18 +1617,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             sigers (list[Siger]): of indexed signature instances"""
         gs = ctr.byteCount(cold=cold) # ctr.count * 4 if cold == Colds.txt else ctr.count * 3
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -1785,7 +1642,7 @@ class Parser:
 
 
     def _WitnessIdxSigs1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 WitnessIdxSigs group
+        """Extract CESRv1 WitnessIdxSigs group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1795,7 +1652,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -1803,7 +1660,7 @@ class Parser:
             wigers (list[Siger]): of indexed signature instances"""
         wigers = []
         for i in range(ctr.count):  # extract each attached signature
-            wiger = yield from self._extractor(ims=ims,
+            wiger = self._extractor(ims=ims,
                                                klas=Siger,
                                                cold=cold,
                                                abort=abort)
@@ -1815,7 +1672,7 @@ class Parser:
 
 
     def _WitnessIdxSigs2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 WitnessIdxSigs group
+        """Extract CESRv2 WitnessIdxSigs group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1825,18 +1682,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             wigers (list[Siger]): of indexed signature instances"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -1850,7 +1707,7 @@ class Parser:
 
 
     def _NonTransReceiptCouples1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 NonTransReceiptCouples group
+        """Extract CESRv1 NonTransReceiptCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1860,7 +1717,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -1868,11 +1725,11 @@ class Parser:
             cigars (list[Cigar]): of signature instances with assigned verfer"""
         cigars = []
         for i in range(ctr.count):  # extract each attached couple
-            verfer = yield from self._extractor(ims=ims,
+            verfer = self._extractor(ims=ims,
                                                klas=Verfer,
                                                cold=cold,
                                                abort=abort)
-            cigar = yield from self._extractor(ims=ims,
+            cigar = self._extractor(ims=ims,
                                                klas=Cigar,
                                                cold=cold,
                                                abort=abort)
@@ -1887,7 +1744,7 @@ class Parser:
 
 
     def _NonTransReceiptCouples2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 NonTransReceiptCouples group
+        """Extract CESRv2 NonTransReceiptCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1897,18 +1754,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             cigars (list[Cigar]): of signature instances with assigned verfer"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -1925,7 +1782,7 @@ class Parser:
 
 
     def _TransIdxSigGroups1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 TransIdxSigGroups group
+        """Extract CESRv1 TransIdxSigGroups group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1935,7 +1792,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -1943,19 +1800,19 @@ class Parser:
             tsgs (list[tuple]): [(prefixer,number,diger,[isigers])]"""
         tsgs = []
         for i in range(ctr.count):  # extract each attached group
-            prefixer = yield from self._extractor(ims=ims,
+            prefixer = self._extractor(ims=ims,
                                                   klas=Prefixer,
                                                   cold=cold,
                                                   abort=abort)
-            number = yield from self._extractor(ims=ims,
+            number = self._extractor(ims=ims,
                                                 klas=Number,
                                                 cold=cold,
                                                 abort=abort)
-            diger = yield from self._extractor(ims=ims,
+            diger = self._extractor(ims=ims,
                                                 klas=Diger,
                                                 cold=cold,
                                                 abort=abort)
-            ictr = yield from self._extractor(ims=ims,
+            ictr = self._extractor(ims=ims,
                                               klas=Counter,
                                               cold=cold,
                                               abort=abort)
@@ -1964,7 +1821,7 @@ class Parser:
                             f"{CtrDex_1_0.ControllerIdxSigs}, got code={ictr.code}")
             isigers = []
             for i in range(ictr.count):  # extract each signature in idx cnt
-                isiger = yield from self._extractor(ims=ims,
+                isiger = self._extractor(ims=ims,
                                                klas=Siger,
                                                cold=cold,
                                                abort=abort)
@@ -1977,7 +1834,7 @@ class Parser:
 
 
     def _TransIdxSigGroups2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 TransIdxSigGroups group
+        """Extract CESRv2 TransIdxSigGroups group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -1987,18 +1844,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             tsgs (list[tuple]): [(prefixer,number,diger,[isigers])]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2031,7 +1888,7 @@ class Parser:
 
 
     def _TransLastIdxSigGroups1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 TransLastIdxSigGroups group
+        """Extract CESRv1 TransLastIdxSigGroups group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2041,7 +1898,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2049,11 +1906,11 @@ class Parser:
             lsgs (list[tuple]): [(prefixer, [isigers])]"""
         lsgs = []
         for i in range(ctr.count):  # extract each attached group
-            prefixer = yield from self._extractor(ims=ims,
+            prefixer = self._extractor(ims=ims,
                                                   klas=Prefixer,
                                                   cold=cold,
                                                   abort=abort)
-            ictr = yield from self._extractor(ims=ims,
+            ictr = self._extractor(ims=ims,
                                               klas=Counter,
                                               cold=cold,
                                               abort=abort)
@@ -2062,7 +1919,7 @@ class Parser:
                             f"{CtrDex_1_0.ControllerIdxSigs}, got code={ictr.code}")
             isigers = []
             for i in range(ictr.count):  # extract each signature in idx cnt
-                isiger = yield from self._extractor(ims=ims,
+                isiger = self._extractor(ims=ims,
                                                klas=Siger,
                                                cold=cold,
                                                abort=abort)
@@ -2075,7 +1932,7 @@ class Parser:
 
 
     def _TransLastIdxSigGroups2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 TransLastIdxSigGroups group
+        """Extract CESRv2 TransLastIdxSigGroups group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2085,18 +1942,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             lsgs (list[tuple]): [(prefixer, [isigers])]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2127,7 +1984,7 @@ class Parser:
 
 
     def _FirstSeenReplayCouples1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 FirstSeenReplayCouples group
+        """Extract CESRv1 FirstSeenReplayCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2137,7 +1994,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2145,11 +2002,11 @@ class Parser:
             frcs (list[tuple]): [(number, dater)]  first seen sn"""
         frcs = []
         for i in range(ctr.count):  # extract each attached group
-            firner = yield from self._extractor(ims=ims,
+            firner = self._extractor(ims=ims,
                                                 klas=Number,
                                                 cold=cold,
                                                 abort=abort)
-            dater = yield from self._extractor(ims=ims,
+            dater = self._extractor(ims=ims,
                                                 klas=Dater,
                                                 cold=cold,
                                                 abort=abort)
@@ -2161,7 +2018,7 @@ class Parser:
 
 
     def _FirstSeenReplayCouples2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 FirstSeenReplayCouples group
+        """Extract CESRv2 FirstSeenReplayCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2171,18 +2028,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             frcs (list[tuple]): [(number, dater)]  first seen sn"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2198,7 +2055,7 @@ class Parser:
 
 
     def _SealSourceCouples1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 SealSourceCouples group
+        """Extract CESRv1 SealSourceCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2208,7 +2065,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2216,11 +2073,11 @@ class Parser:
             sscs (list[tuple]): [(seqner, number)]"""
         sscs = []
         for i in range(ctr.count):  # extract each attached group
-            number = yield from self._extractor(ims=ims,
+            number = self._extractor(ims=ims,
                                                 klas=Number,
                                                 cold=cold,
                                                 abort=abort)
-            diger = yield from self._extractor(ims=ims,
+            diger = self._extractor(ims=ims,
                                                 klas=Diger,
                                                 cold=cold,
                                                 abort=abort)
@@ -2232,7 +2089,7 @@ class Parser:
 
 
     def _SealSourceCouples2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 SealSourceCouples group
+        """Extract CESRv2 SealSourceCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2242,18 +2099,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             sscs (list[tuple]): [(seqner, number)]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2269,7 +2126,7 @@ class Parser:
 
 
     def _SealSourceTriples1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 SealSourceTriples group
+        """Extract CESRv1 SealSourceTriples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2279,7 +2136,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2287,15 +2144,15 @@ class Parser:
             ssts (list[tuple]): [(prefixer, seqner, saider)]"""
         ssts = []
         for i in range(ctr.count):  # extract each attached group
-            prefixer = yield from self._extractor(ims=ims,
+            prefixer = self._extractor(ims=ims,
                                                   klas=Prefixer,
                                                   cold=cold,
                                                   abort=abort)
-            number = yield from self._extractor(ims=ims,
+            number = self._extractor(ims=ims,
                                                 klas=Number,
                                                 cold=cold,
                                                 abort=abort)
-            diger = yield from self._extractor(ims=ims,
+            diger = self._extractor(ims=ims,
                                                 klas=Diger,
                                                 cold=cold,
                                                 abort=abort)
@@ -2307,7 +2164,7 @@ class Parser:
 
 
     def _SealSourceTriples2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract and strip CESRv2 SealSourceTriples group
+        """Extract and strip CESRv2 SealSourceTriples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2317,18 +2174,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             ssts (list[tuple]): [(prefixer, seqner, saider)]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2345,7 +2202,7 @@ class Parser:
 
 
     def _TypedDigestSealCouples(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 TypedDigestSealCouples group
+        """Extract CESRv2 TypedDigestSealCouples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2355,18 +2212,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             tdcs (list[tuple]): [(verser, noncer)]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2382,7 +2239,7 @@ class Parser:
 
 
     def _BlindedStateQuadruples(self, exts, ims, ctr, cold, abort):
-        """Generator to extract and strip CESRv2 BlindedStateQuadruples group
+        """Extract and strip CESRv2 BlindedStateQuadruples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2392,18 +2249,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             bsqs (list[tuple]): [(diger, noncer, acdcer, stater)]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2421,7 +2278,7 @@ class Parser:
 
 
     def _BoundStateSextuples(self, exts, ims, ctr, cold, abort):
-        """Generator to extract and strip CESRv2 BoundStateSextuples group
+        """Extract and strip CESRv2 BoundStateSextuples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2431,18 +2288,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             bsss (list[tuple]): [(diger, noncer, acdcer, stater, number, eventer)]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2462,7 +2319,7 @@ class Parser:
 
 
     def _TypedMediaQuadruples(self, exts, ims, ctr, cold, abort):
-        """Generator to extract and strip CESRv2 TypedMediaQuadruples group
+        """Extract and strip CESRv2 TypedMediaQuadruples group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2472,7 +2329,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2480,11 +2337,11 @@ class Parser:
             exts.tmqs (list[tuple]): [(diger, noncer, labeler, texter)]
         """
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2502,7 +2359,7 @@ class Parser:
 
 
     def _TypedStructs(self, exts, ims, ctr, cold, abort):
-        """Generator to extract and strip CESRv2 TypedStructs group for mixed
+        """Extract and strip CESRv2 TypedStructs group for mixed
         list of TypedAttributeBlocks TABs as serialized namedtuples with first
         field tab as type tag.
 
@@ -2514,7 +2371,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2522,11 +2379,11 @@ class Parser:
             ext.tabs (list[list[NamedTuple]]): [(tagger+...)]
         """
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2555,7 +2412,7 @@ class Parser:
 
 
     def _PathedMaterialCouples(self, exts, ims, ctr, cold, abort):
-        """Generator to extract  and strip CESR v1 and v2 PathedMaterialCouples
+        """Extract  and strip CESR v1 and v2 PathedMaterialCouples
         Includes both big and small sized groups.
         Since v1 counts quadlets/triples the logic is the same for both v1 and v2.
         The contexts of a pathed material group
@@ -2571,7 +2428,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2579,11 +2436,11 @@ class Parser:
             pims (list[bytes]): [gims]
         """
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims
@@ -2594,7 +2451,7 @@ class Parser:
 
 
     def _ESSRPayloadGroup1(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv1 ESSRPayloadGroup group
+        """Extract CESRv1 ESSRPayloadGroup group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2604,7 +2461,7 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
@@ -2612,7 +2469,7 @@ class Parser:
             essrs (list[Texter]): [texter]"""
         essrs = []
         for i in range(ctr.count):  # extract each attached group
-            texter = yield from self._extractor(ims=ims,
+            texter = self._extractor(ims=ims,
                                                 klas=Texter,
                                                 cold=cold,
                                                 abort=abort)
@@ -2624,7 +2481,7 @@ class Parser:
 
 
     def _ESSRPayloadGroup2(self, exts, ims, ctr, cold, abort):
-        """Generator to extract CESRv2 ESSRPayloadGroup group
+        """Extract CESRv2 ESSRPayloadGroup group
 
         Parameters:
             exts (dict): of extracted group elements for keyword args.
@@ -2634,18 +2491,18 @@ class Parser:
             abort (bool): True means abort if not enough bytes in ims. Use when
                     this group is enclosed in another group that has
                     already been extracted from stream
-                False yield if not enough bytes in ims. Use when this
+                False raise StreamPause if not enough bytes in ims. Use when this
                     group is at top level of stream not enclosed in
                     another already extracted group.
 
         Returns:
             essrs (list[Texter]): [texter]"""
         gs = ctr.byteCount(cold=cold)
-        while len(ims) < gs:
+        if len(ims) < gs:
             if abort:  # assumes already full frame extracted unexpected problem
                 raise ShortageError(f"Unexpected stream shortage on enclosed "
                                     f"group code={ctr.qb64}")
-            yield  # wait until have full group size
+            raise StreamPause()  # wait until have full group size
 
         gims = ims[:gs]  # copy out group sized substream
         del ims[:gs]  # strip off from ims

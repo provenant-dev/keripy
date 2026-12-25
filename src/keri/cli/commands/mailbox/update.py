@@ -5,8 +5,7 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import Parsery, existingHby
 
@@ -30,16 +29,13 @@ parser.add_argument('--aeid', help='qualified base64 of non-transferable identif
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(update, **kwa)]
+    update(args)
 
 
-def update(tymth, tock=0.0, **opts):
+def update(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

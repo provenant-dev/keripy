@@ -9,7 +9,8 @@ Registrar service support for managing Registries of ACDC state
 
 from dataclasses import dataclass, replace
 
-from hio.help import ogler
+from ..acting import owned
+from ..help import ogler
 
 from ..core import (BlindState, Blinder, BoundState, Diger, Infoage, Noncer,
                     Number, SealSource, Tagger, Tabs, Treeage,
@@ -148,6 +149,7 @@ class Regery:
                                                                   base=base,
                                                                   temp=temp,
                                                                   web=web)
+        self.baser.master = hby.db  # all changes by the Scribe of hby.db
         self.store = RegistryStore(self.baser)
         # Committed SIT parts live on disk; staged edits stay separate.
         self._bulkStates = {}
@@ -159,6 +161,13 @@ class Regery:
         if self.store.opened:
             self.loadRegistries()
 
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.hby.db, "scribe", None)
+
+
+    @owned
     def makeRegistry(self, name, prefix, **kwa):
         """Create, stage, and register a new local V2 registry.
 
@@ -190,6 +199,7 @@ class Regery:
         self.names[name] = reg
         return reg
 
+    @owned
     def loadRegistries(self):
         """Load persisted registry aliases into the in-memory manager maps.
 
@@ -243,6 +253,7 @@ class Regery:
         """
         return self.names.get(name)
 
+    @owned
     def ingestSitBatch(self, batch):
         """Verify a published batch and retain its child TEL and SIT evidence.
 
@@ -313,6 +324,7 @@ class Regery:
         self.sitProofs.update(proofs)
         return state
 
+    @owned
     def processEscrows(self):
         """Retry queued escrow work for every managed registry.
 
@@ -369,6 +381,12 @@ class Registry:
                                                 regk=regk)
 
     @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.hab.db, "scribe", None)
+
+
+    @property
     def regk(self):
         # Surface the engine's current registry binding through the legacy API.
         return self._eventer.regk
@@ -416,6 +434,7 @@ class Registry:
         """
         return self._eventer.regser
 
+    @owned
     def processEvent(self, serder):
         """Store one registry event and commit it when anchor and order allow.
 
@@ -438,6 +457,7 @@ class Registry:
         # Delegate TEL ingestion to the shared local event engine.
         return self._eventer.processEvent(serder)
               
+    @owned
     def processEscrows(self):
         """Retry missing-anchor and out-of-order escrows for this registry.
 
@@ -451,6 +471,7 @@ class Registry:
         # lives beside the rest of the TEL engine in regeventing.py.
         self._eventer.processEscrows()
 
+    @owned
     def anchorMsg(self, said, number=None, diger=None):
         """Validate and record the KEL anchor for one stored registry event.
 
@@ -479,6 +500,7 @@ class Registry:
         # the shared local event engine.
         return self._eventer.anchorMsg(said, number=number, diger=diger)
 
+    @owned
     def make(self, **kwa):
         """Create and stage a registry inception event for this registry.
 
@@ -493,6 +515,7 @@ class Registry:
         self.processEvent(serder)
         return serder
 
+    @owned
     def blind(self, acdc, state, **kwa):
         """Create and stage one blindable registry state update event.
 
@@ -526,11 +549,13 @@ class Registry:
         # frontier walk and TEL event creation now live in regeventing.py.
         return self._eventer.blind(acdc=acdc, state=state, **kwa)
 
+    @owned
     def present(self, grant, state="presented", **kwa):
         """Create a blinded registry update binding a grant message SAID."""
         # Delegate event construction to this registry's TEL engine.
         return self._eventer.present(grant=grant, state=state, **kwa)
 
+    @owned
     def vacate(self, **kwa):
         """Create a vacuous update that leaves the prior registry state in force."""
         # Delegate vacuous event construction to the TEL engine.
@@ -551,6 +576,12 @@ class Registrar:
             None
         """
         self.rgy = rgy
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return self.rgy.scribe
+
 
     def _registry(self, registry):
         """Resolve a registry object from an instance, key, or local name.
@@ -575,6 +606,7 @@ class Registrar:
             raise ConfigurationError(f"unknown registry {registry}")
         return reg
 
+    @owned
     def makeRegistry(self, name, prefix, **kwa):
         """Create and register a named registry for one local habitat.
 
@@ -588,6 +620,7 @@ class Registrar:
         """
         return self.rgy.makeRegistry(name=name, prefix=prefix, **kwa)
 
+    @owned
     def issue(self, registry, acdc, state="issued", **kwa):
         """Create one blindable registry update through the facade.
 
@@ -770,6 +803,7 @@ class Registrar:
             return BulkStatus(phase="published", batch=None)
         return None
 
+    @owned
     def stageBulk(self, master, events, *, tuid=None):
         """Prepare one batch without changing the published TEL view.
 
@@ -893,6 +927,7 @@ class Registrar:
         self.rgy._bulkPending[master.regk] = (batch, mainTree)
         return batch
 
+    @owned
     def finalizeBulk(self, batch):
         """Commit and publish a staged batch after verifying its KEL anchor.
 
@@ -1032,6 +1067,7 @@ class Registrar:
         del self.rgy._bulkPending[master.regk]
         return response, stream
 
+    @owned
     def present(self, registry, grant, state="presented", **kwa):
         """Bind a grant message SAID in an issuee-controlled registry."""
         # Resolve an instance, registry key, or local alias.
@@ -1039,6 +1075,7 @@ class Registrar:
         # Build the presentation update through the resolved registry.
         return reg.present(grant=grant, state=state, **kwa)
 
+    @owned
     def vacate(self, registry, **kwa):
         """Append a vacuous blinded update through the public facade."""
         # Resolve an instance, registry key, or local alias.

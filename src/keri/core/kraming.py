@@ -16,8 +16,8 @@ from dataclasses import dataclass, astuple
 
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ..acting import Actor, owned
+from ..help import ogler
 
 
 from .coring import Verser, Prefixer, Diger, Dater, Number
@@ -127,6 +127,12 @@ class Kramer:
 
         # Staged accept-window increases (see changeConfig, reconcileConfig)
         self._pending = {}
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.db, "scribe", None)
+
 
     @classmethod
     def _mergeOobiDenials(cls, fullDenials):
@@ -1015,6 +1021,7 @@ class Kramer:
             if not kwa.get(name):
                 kwa.pop(name, None)
 
+    @owned
     def intake(self, serder, kwa=None, *, persist=True):
         """Process message through KRAM denial and cache logic.
 
@@ -1037,6 +1044,7 @@ class Kramer:
         return serder  # KRAM disabled for all messages return message for further processing
 
 
+    @owned
     def kramit(self, msg, kwa=None, *, persist=True):
         """Core KRAM processing logic.
 
@@ -1735,6 +1743,7 @@ class Kramer:
                 else:
                     raise KramError("Unexpected auth type while kraming.")
 
+    @owned
     def changeConfig(self, newCf, deltaOverride=None):
         """
         Apply a new cache‑type configuration using full Case‑3 (see KRAM specs), coverage‑aware
@@ -1952,6 +1961,7 @@ class Kramer:
         self._kramCTYPCf = new
 
 
+    @owned
     def reconcileConfig(self):
         """
         Finalize staged accept‑window updates whose required delta time has elapsed.
@@ -2278,6 +2288,7 @@ class Kramer:
                 raise KramError("Coverage hole detected, new configuration is invalid")
 
 
+    @owned
     def _pruneMessages(self, rdt_ms):
         """
         Check message ID and prune expired cache entries and associated state.
@@ -2312,6 +2323,7 @@ class Kramer:
 
         return pruned
 
+    @owned
     def _pruneExchanges(self, rdt_ms):
         """
         Check exchanges ID and prune expired cache entries and associated state.
@@ -2350,24 +2362,32 @@ class Kramer:
         return pruned
 
 
-class Pruner(doing.Doer):
+class Pruner(Actor):
+    """Periodically removes expired entries from the caches of a Kramer"""
 
-    def __init__(self, kramer, tock, period=1.0):
+    def __init__(self, kramer, tock=1.0):
+        """
+        Parameters:
+            kramer (Kramer): whose caches to prune
+            tock (float): seconds between prunes"""
+        super().__init__(db=kramer.db)
         self.kramer = kramer
         self.tock = tock
-        super().__init__(doers=[self.do], tock=period)
 
-    def do(self, tymth, tock=0.0, **opts):
-        self.wind(tymth)
-        self.tock = tock
+    def opened(self):
+        self.sweep()
 
-        while True:
-            # compute receiver time in ms
-            rdt_ms = int(helping.nowUTC().timestamp() * 1000)
+    def sweep(self):
+        """Prune, again after .tock seconds"""
+        self.prune()
+        self.later(self.tock, self.sweep)
 
-            # check prune both messages and exchanges
-            self.kramer._pruneMessages(rdt_ms=rdt_ms)
-            self.kramer._pruneExchanges(rdt_ms=rdt_ms)
+    def prune(self):
+        """Remove what has expired by now from both messages and exchanges"""
+        self.step(self._prune)
 
-            # yield back to Doist
-            yield self.tock
+    def _prune(self):
+        # compute receiver time in ms
+        rdt_ms = int(helping.nowUTC().timestamp() * 1000)
+        self.kramer._pruneMessages(rdt_ms=rdt_ms)
+        self.kramer._pruneExchanges(rdt_ms=rdt_ms)

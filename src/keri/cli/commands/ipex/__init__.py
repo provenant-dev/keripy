@@ -5,8 +5,5 @@ keri.app.cli.commands.ipex Package
 
 """
 
-from .admit import AdmitDoer
-from .grant import GrantDoer
-from .join import JoinDoer
-from .list import ListDoer
-from .spurn import SpurnDoer
+from .join import Joiner
+from .list import Lister

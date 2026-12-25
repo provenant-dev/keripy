@@ -6,8 +6,7 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from .....help import ogler
 
 from ....common import Parsery, existingHby
 
@@ -27,14 +26,10 @@ def list_registries(args):
     """ Command line list credential registries handler
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(registries, **kwa)]
+    registries(args)
 
 
-def registries(tymth, tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
+def registries(args):
     name = args.name
     base = args.base
     bran = args.bran

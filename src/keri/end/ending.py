@@ -5,6 +5,7 @@ keri.end.ending module
 ReST API endpoints
 """
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -15,9 +16,7 @@ from collections import namedtuple
 from collections.abc import Mapping
 
 import falcon
-from hio import base
-from hio.core import http, wiring
-from hio.help import ogler
+from ..help import ogler
 
 from ..kering import Roles, Schemes
 
@@ -393,16 +392,14 @@ def desiginput(value):
 
 # Falcon reource endpoints
 
-class PointEnd(base.Tymee):
+class PointEnd:
     """
     ReST API for SEID (Service Endpoint IDentifier) database for each identifier prefix"""
 
-    def __init__(self, hby, **kwa):
+    def __init__(self, hby):
         """
         Parameters:
-            hab (habbing.Hab):  instance of local habitat
-            tymth (function): tymth for superclass (inherited)"""
-        super(PointEnd, self).__init__(**kwa)
+            hab (habbing.Hab):  instance of local habitat"""
         self.hby = hby
 
     def on_post(self, req, rep, aid, role):
@@ -467,16 +464,14 @@ class PointEnd(base.Tymee):
         rep.text = message
 
 
-class LocationEnd(base.Tymee):
+class LocationEnd:
     """
     ReST API for Service Endpoint database for each Service Endpoint Identifier prefix"""
 
-    def __init__(self, hby, **kwa):
+    def __init__(self, hby):
         """
         Parameters:
-            hab (habbing.Hab):  instance of local habitat
-            tymth (function): tymth for superclass (inherited)"""
-        super(LocationEnd, self).__init__(**kwa)
+            hab (habbing.Hab):  instance of local habitat"""
         self.hby = hby
 
     def on_get(self, req, rep):
@@ -496,16 +491,14 @@ class LocationEnd(base.Tymee):
         rep.text = message
 
 
-class AdminEnd(base.Tymee):
+class AdminEnd:
     """
     ReST API for admin of service endpoints"""
 
-    def __init__(self, hby, **kwa):
+    def __init__(self, hby):
         """
         Parameters:
-            hab (habbing.Hab):  instance of local habitat
-            tymth (function): tymth for superclass (inherited)"""
-        super(AdminEnd, self).__init__(**kwa)
+            hab (habbing.Hab):  instance of local habitat"""
         self.hby = hby
 
     def on_get(self, req, rep):
@@ -600,32 +593,60 @@ WEB_DIR_PATH = os.path.dirname(
 STATIC_DIR_PATH = os.path.join(WEB_DIR_PATH, 'static')
 
 
-def loadEnds(app, hby, *, tymth=None, default=None, static=False):
+class StaticSink:
+    """Falcon sink that serves static files in support of a client side web app.
+    Modified from class of same name in hio.core.http.serving of the hio package,
+    see NOTICE"""
+    StaticSinkBasePath = "/static"
+    DefaultStaticSinkBasePath = "/"
+
+    def __init__(self, staticDirPath):
+        """
+        Parameters:
+            staticDirPath (str): path of directory with the files"""
+        self.staticDirPath = staticDirPath
+
+    def __call__(self, req, rep):
+        path = req.path.removeprefix(self.StaticSinkBasePath)
+        path = path.removeprefix(self.DefaultStaticSinkBasePath)
+        if not path:  # return default
+            path = "index.html"
+        root = os.path.realpath(self.staticDirPath)
+        path = os.path.realpath(os.path.join(root, path))
+        if not path.startswith(root + os.sep) or not os.path.isfile(path):
+            raise falcon.HTTPError(falcon.HTTP_NOT_FOUND,
+                                   title='Missing Resource',
+                                   description=f'File "{req.path}" not found or forbidden')
+
+        filetype = mimetypes.guess_type(path, strict=True)[0]  # get first guess
+        rep.set_header("Content-Type", "{}; charset=UTF-8".format(filetype))
+        rep.status = falcon.HTTP_200
+        with open(path, 'rb') as f:
+            rep.data = f.read()
+
+
+def loadEnds(app, hby, *, default=None, static=False):
     """
     Load endpoints for app with shared resource dependencies
     This function provides the endpoint resource instances
-    with references to the needed shared dependencies::
-
-        tymth: virtual time reference injection function from Tymist subclass
-        hab: local habitat
+    with references to the needed shared dependencies.
 
     Parameters:
         app (falcon.App): Falcon Rest app for endpoint route registration
         hby (Habery): glocal database environment
-        tymth (callable):  reference to tymist (Doist, DoDoer) virtual time reference
-            default (str) qb64 AID of the 'self' of the node for
-            static (bool) True exposes a sink end point for static files."""
+        default (str) qb64 AID of the 'self' of the node for
+        static (bool) True exposes a sink end point for static files."""
     if static:
-        sink = http.serving.StaticSink(staticDirPath=STATIC_DIR_PATH)
+        sink = StaticSink(staticDirPath=STATIC_DIR_PATH)
         app.add_sink(sink, prefix=sink.DefaultStaticSinkBasePath)
 
     # Resources are represented by long-lived class instances
     # handles all requests to '/end' URL path
-    app.add_route('/end/{aid}/{role}', PointEnd(tymth=tymth, hby=hby))
+    app.add_route('/end/{aid}/{role}', PointEnd(hby=hby))
     # handles all requests to '/loc' URL path
-    app.add_route('/loc', LocationEnd(tymth=tymth, hby=hby))
+    app.add_route('/loc', LocationEnd(hby=hby))
     # handles all requests to '/admin' URL path
-    app.add_route('/admin', AdminEnd(tymth=tymth, hby=hby))
+    app.add_route('/admin', AdminEnd(hby=hby))
 
     end = OOBIEnd(hby=hby, default=default)
     app.add_route("/oobi", end)
@@ -634,48 +655,29 @@ def loadEnds(app, hby, *, tymth=None, default=None, static=False):
     app.add_route("/oobi/{aid}/{role}/{eid}", end)
 
 
-def setup(name="who", temp=False, tymth=None, isith=None, count=1,
-          remotePort=5621, localPort=5620, webPort=8081):
+def setup(name="who", temp=False, isith=None, count=1, webPort=8081):
     """
-    Setup and return doers list to run controller"""
+    Setup controller with a web server for the endpoints and start it
 
-    from ..app.habbing import Habery, HaberyDoer
+    Returns:
+        Habery: whose .close() stops the server"""
+
+    from ..app.habbing import Habery
+    from ..app.serving import HttpServer
 
     # setup habery with resources
     hby = Habery(name=name, base="endo", temp=True, free=True)
-    hbyDoer = HaberyDoer(habery=hby)  # setup doer
 
     # make hab
     hab = hby.makeHab(name=name, isith=isith, icount=count)
 
-    # setup wirelog to create test vectors
-    path = os.path.dirname(__file__)
-    path = os.path.join(path, 'logs')
-    wl = wiring.WireLog(samed=True, filed=True, name=name, prefix='keri',
-                        reopen=True, headDirPath=path)
-    wireDoer = wiring.WireLogDoer(wl=wl)  # setup doer
-
-    # client = tcp.Client(host='127.0.0.1', port=remotePort, wl=wl)
-    # clientDoer = tcp.ClientDoer(client=client)  # setup doer
-    # director = directing.Director(hab=hab, client=client, tock=0.125)
-    # reactor = directing.Reactor(hab=hab, client=client)
-
     # must do it here to inject into Falcon endpoint resource instances
     myapp = falcon.App(cors_enable=True)  # falcon.App instances are callable WSGI apps
-    loadEnds(myapp, tymth=tymth, hby=hby)
+    loadEnds(myapp, hby=hby)
 
-    webServer = http.Server(name="keri.wsgi.server", app=myapp, port=webPort, wl=wl)
-    webServerDoer = http.ServerDoer(server=webServer)
-
-    # server = tcp.Server(host="", port=localPort, wl=wl)
-    # serverDoer = tcp.ServerDoer(server=server)  # setup doer
-    # directant = directing.Directant(hab=hab, server=server)
-    # Reactants created on demand by directant
+    HttpServer.start(myapp, port=webPort, db=hby.db)
 
     logger.info("\nWeb ReST API Controller %s:\nNamed %s on HTTP port %s.\n\n",
                 hab.pre, hab.name, webPort)
 
-    # return [ksDoer, dbDoer, habDoer, wireDoer, clientDoer, director, reactor,
-    # serverDoer, directant, webServerDoer]
-
-    return [hbyDoer, wireDoer, webServerDoer]
+    return hby

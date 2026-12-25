@@ -7,8 +7,9 @@ from contextlib import contextmanager
 from math import ceil
 from urllib.parse import urlsplit
 
-from hio.base import doing
-from hio.help import hicting, ogler
+from .. import acting
+from ..acting import owned
+from ..help import Mict, ogler
 
 from .configing import Configer
 from .keeping import Keeper, Manager
@@ -187,6 +188,7 @@ class Habery:
                                                                reopen=True,
                                                                clear=clear)
 
+        self.ks.master = self.db  # all changes by the Scribe of .db
         self.mgr = None  # wait to setup until after ks is known to be opened
         self.rtr = Router()
         self.rvy = Revery(db=self.db, rtr=self.rtr)
@@ -207,7 +209,14 @@ class Habery:
         if self.db.opened and self.ks.opened:
             self.setup(**self._inits)  # finish setup later
 
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.db, "scribe", None)
 
+
+
+    @owned
     def setup(self, *, seed=None, aeid=None, bran=None, pidx=None, algo=None,
               salt=None, tier=None, free=False, temp=None, ):
         """Finish initialisation of the ``Habery`` after ``db`` and ``ks`` are open.
@@ -245,7 +254,7 @@ class Habery:
             tier (str | None): Security tier (``Tierage``) controlling the
                 cost of salt-to-seed stretching.
             free (bool): When ``True``, releases (closes) resources when the
-                associated ``Doer`` exits.
+                command that uses this ends.
             temp (bool | None): When ``True``, overrides the instance
                 ``temp`` flag to use fast salt-stretch methods during setup.
 
@@ -289,6 +298,7 @@ class Habery:
         self.loadHabs()
         self.inited = True
 
+    @owned
     def loadHabs(self):
         """Load all ``Hab`` instances persisted in the database into ``.habs``.
 
@@ -360,6 +370,7 @@ class Habery:
 
         self.reconfigure()  # post hab load reconfiguration
 
+    @owned
     def makeHab(self, name, ns=None, cf=None, **kwa):
         """Create, persist, and return a new local ``Hab``.
 
@@ -408,6 +419,7 @@ class Habery:
         self.habs[hab.pre] = hab
         return hab
 
+    @owned
     def makeGroupHab(self, group, mhab, smids, rmids=None, ns=None, **kwa):
         """Create, persist, and return a new multisig ``GroupHab``.
 
@@ -480,6 +492,7 @@ class Habery:
         return hab
 
 
+    @owned
     def joinGroupHab(self, pre, group, mhab, smids, rmids=None, ns=None):
         """Join an existing multisig group as a participant without creating a
         new inception event.
@@ -547,6 +560,7 @@ class Habery:
         self.habs[hab.pre] = hab
         return hab
 
+    @owned
     def makeSignifyHab(self, name, ns=None, **kwa):
         """Create, persist, and return a new ``SignifyHab`` (Signify-managed
         single identifier).
@@ -567,6 +581,7 @@ class Habery:
         self.habs[hab.pre] = hab
         return hab
 
+    @owned
     def makeSignifyGroupHab(self, name, mhab, smids, rmids=None,  ns=None, **kwa):
         """Create, persist, and return a new ``SignifyGroupHab`` (Signify-managed
         multisig group identifier).
@@ -594,6 +609,7 @@ class Habery:
         self.habs[hab.pre] = hab
         return hab
 
+    @owned
     def joinSignifyGroupHab(self, pre, name, mhab, smids, rmids=None, ns=None):
         """Join an existing Signify-managed multisig group as a participant
         without creating a new inception event.
@@ -661,6 +677,7 @@ class Habery:
         self.habs[hab.pre] = hab
         return hab
 
+    @owned
     def deleteHab(self, name, ns=None):
         """Remove a ``Hab`` from the database and from ``.habs``.
 
@@ -755,6 +772,9 @@ class Habery:
             clear (bool): When ``True``, remove the resource directories in
                 addition to closing them.  Temporary resources (``temp=True``)
                 are always cleared regardless of this flag."""
+        if self.db:  # stop actors before closing any database they use
+            self.db.release()
+
         if self.ks:
             self.ks.close(clear=self.ks.temp or clear)
 
@@ -763,6 +783,19 @@ class Habery:
 
         if self.cf:
             self.cf.close(clear=self.cf.temp)
+
+    def until(self, test, timeout=None):
+        """Wait until test() is truthy and return its value.
+
+        Actors make progress in the meantime. Raises the exception of an actor
+        that fails, so that this does not wait for work no one will do.
+
+        Parameters:
+            test (Callable): without parameters. Called after each change to the
+                databases, by the actor that makes the changes, so it must be
+                quick and must not wait on another actor
+            timeout (float|None): seconds after which to raise pykka.Timeout"""
+        return acting.wait(acting.engage(self.db).when(test), timeout=timeout)
 
     @property
     def kevers(self):
@@ -810,6 +843,7 @@ class Habery:
 
         return None
 
+    @owned
     def reconfigure(self):
         """Apply configuration from the ``Configer`` config file to this
         ``Habery``.
@@ -940,63 +974,6 @@ class Signator:
         return self._hab.kever.verfers[0].verify(cigar.raw, ser)
 
 
-class HaberyDoer(doing.Doer):
-    """Doer subclass that manages Habery lifecycle within a coroutine context.
-
-    Initializes the Habery on enter if not already inited, and closes it on
-    exit if inited and free. Intended to drive Habery setup and teardown as
-    part of a Doist-managed task graph.
-
-    Attributes:
-        habery (Habery): Habery instance whose lifecycle this doer manages.
-
-    Inherited Attributes:
-        done (bool): Completion state. ``True`` means finished normally;
-            ``False`` indicates incomplete due to close or abort.
-        tyme (float): Relative cycle time obtained from the injected
-            ``tymth`` closure.
-        tymth (callable): Injected closure returned by ``Tymist.tymeth()``.
-            Call it to get the current ``Tymist.tyme``. Injected via
-            ``wind()``.
-        tock (float): Desired seconds between ``recur`` calls. Zero means run
-            ASAP. Non-negative.
-
-    Note:
-        Implements the Doer coroutine protocol: ``enter``, ``recur``,
-        ``exit``, ``close``, and ``abort``. See ``doing.Doer`` for the full
-        interface."""
-    def __init__(self, habery, **kwa):
-        """Initializes HaberyDoer with the Habery instance to manage.
-
-        Parameters:
-            habery (Habery): Habery instance to initialize and close during
-                the doer lifecycle.
-            **kwa: Additional keyword arguments forwarded to Doer.__init__."""
-        super(HaberyDoer, self).__init__(**kwa)
-        self.habery = habery
-
-    def enter(self, *, temp=None):
-        """Enters the doer context and initializes Habery if not already inited.
-
-        Calls habery.setup() with its stored _inits parameters only when
-        habery.inited is False. No-ops if Habery is already initialized.
-
-        Parameters:
-            temp (bool | None): Unused in this implementation. Present for
-                interface compatibility with the base Doer enter signature."""
-        if not self.habery.inited:
-            self.habery.setup(**self.habery._inits)
-
-    def exit(self):
-        """Exits the doer context and closes Habery if inited and free.
-
-        Calls habery.close() with clear set to habery.temp, which causes
-        database files to be removed when operating in temporary mode.
-        No-ops if Habery is not inited or not free."""
-        if self.habery.inited and self.habery.free:
-            self.habery.close(clear=self.habery.temp)
-
-
 class BaseHab:
     """Hab class provides a given identifier controller's local resource environment
     i.e. hab or habitat. Includes dependency injection of database, keystore,
@@ -1055,6 +1032,12 @@ class BaseHab:
 
         self.inited = False
         self.delpre = None  # assigned laster if delegated
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.db, "scribe", None)
+
 
 
     def incept(self, DnD, code, data, delpre, estOnly, isith, verfers, nsith,
@@ -1134,6 +1117,7 @@ class BaseHab:
         return serder
 
 
+    @owned
     def make(self, **kwa):
         """Alias for ``.incept``.
 
@@ -1143,6 +1127,7 @@ class BaseHab:
 
 
 
+    @owned
     def save(self, habord):
         self.db.habs.pin(keys=self.pre,
                          val=habord)
@@ -1275,6 +1260,7 @@ class BaseHab:
         return self.db.prefixes
 
 
+    @owned
     def rotate(self, *, verfers=None, digers=None, isith=None, nsith=None,
                         toad=None, cuts=None, adds=None, data=None,
                         kind=Kinds.json, version=Version, framed=False,
@@ -1400,6 +1386,7 @@ class BaseHab:
 
         return msg
 
+    @owned
     def interact(self, *, data=None, kind=Kinds.json, version=Version,
                 framed=False, nested=False, gvrsn=Version, genusify=False):
         """Perform interaction operation. Register interaction in database.
@@ -1532,6 +1519,7 @@ class BaseHab:
         return self.endorse(serder, last=True, framed=False, gvrsn=gvrsn)
 
 
+    @owned
     def exchange(self, *,
                  receiver="",
                  prior="",
@@ -1715,6 +1703,7 @@ class BaseHab:
         return msg
 
 
+    @owned
     def receipt(self, serder, kind=Kinds.json, version=Version, framed=False,
                     nested=False, gvrsn=Version, genusify=False):
         """Build own receipt ``rct`` message of serder with count code and
@@ -1781,6 +1770,7 @@ class BaseHab:
         return msg
 
 
+    @owned
     def witness(self, serder, kind=Kinds.json, version=Version, framed=False,
                       nested=False, gvrsn=Version, genusify=False):
         """Build own witness receipt ``rct`` message of serder with count code
@@ -2015,8 +2005,8 @@ class BaseHab:
             scheme (str): url scheme filter. Empty string means all schemes.
 
         Returns:
-            hicting.Mict: urls keyed by scheme for the given ``eid``."""
-        return hicting.Mict([(keys[1], loc.url) for keys, loc in
+            Mict: urls keyed by scheme for the given ``eid``."""
+        return Mict([(keys[1], loc.url) for keys, loc in
                              self.db.locs.getTopItemIter(keys=(eid, scheme)) if loc.url])
 
 
@@ -2036,12 +2026,12 @@ class BaseHab:
             allowed (bool): True means include allowed endpoint providers.
 
         Returns:
-            hicting.Mict: nested Mict keyed as ``rurls[role][eid][scheme]``,
+            Mict: nested Mict keyed as ``rurls[role][eid][scheme]``,
                 where each leaf value is a url string."""
         if eids is None:
             eids = []
 
-        rurls = hicting.Mict()
+        rurls = Mict()
 
         if role == Roles.witness:
             if kever := self.kevers[cid] if cid in self.kevers else None:
@@ -2051,14 +2041,14 @@ class BaseHab:
                         surls = self.fetchUrls(eid, scheme=scheme)
                         if surls:
                             rurls.add(Roles.witness,
-                                      hicting.Mict([(eid, surls)]))
+                                      Mict([(eid, surls)]))
 
         for (_, erole, eid), end in self.db.ends.getTopItemIter(keys=(cid, role)):
             if (enabled and end.enabled) or (allowed and end.allowed):
                 if not eids or eid in eids:
                     surls = self.fetchUrls(eid, scheme=scheme)
                     if surls:
-                        rurls.add(erole, hicting.Mict([(eid, surls)]))
+                        rurls.add(erole, Mict([(eid, surls)]))
         return rurls
 
 
@@ -2077,7 +2067,7 @@ class BaseHab:
             allowed (bool): True means include allowed witnesses.
 
         Returns:
-            hicting.Mict: nested Mict keyed as ``rurls[role][eid][scheme]``,
+            Mict: nested Mict keyed as ``rurls[role][eid][scheme]``,
                 where each leaf value is a url string. Role is always
                 ``witness`` for results from this method."""
         return (self.fetchRoleUrls(cid=cid,
@@ -2175,6 +2165,7 @@ class BaseHab:
                             gvrsn=gvrsn, genusify=genusify)
 
 
+    @owned
     def makeEndRole(self, eid, role=Roles.controller, allow=True, stamp=None,
                     **kwa):
         """Return a reply message allowing or disallowing endpoint provider
@@ -2274,6 +2265,7 @@ class BaseHab:
         return msgs
 
 
+    @owned
     def makeLocScheme(self, url, eid=None, scheme="http", stamp=None, **kwa):
         """Return a reply message of own url service endpoint at ``scheme``.
 
@@ -2873,6 +2865,7 @@ class Hab(BaseHab):
     def __init__(self, **kwa):
         super(Hab, self).__init__(**kwa)
 
+    @owned
     def incept(self, *, secrecies=None, iridx=0, code=MtrDex.Blake3_256,
                dcode=MtrDex.Blake3_256, icode=MtrDex.Ed25519_Seed, ncode=None,
                transferable=True, isith=None, icount=1, nsith=None, ncount=None,
@@ -3032,6 +3025,7 @@ class Hab(BaseHab):
         pp = self.ks.prms.get(self.pre)
         return pp.algo
 
+    @owned
     def rotate(self, *, isith=None, nsith=None, ncount=None, ncode=None, toad=None,
                cuts=None, adds=None, data=None, **kwa):
         """Perform a rotation operation and register it in the database.
@@ -3167,6 +3161,7 @@ class SignifyHab(BaseHab):
         raise KeriError("Signify hab does not support local signing")
 
 
+    @owned
     def incept(self, *, serder=None, sigers=None, tsgs=None, lsgs=None,
                         wigers=None, cigars=None, bonds=None,
                         framed=False, nested=False,
@@ -3236,6 +3231,7 @@ class SignifyHab(BaseHab):
         return msg
 
 
+    @owned
     def rotate(self, *, serder=None, sigers=None, tsgs=None, lsgs=None,
                         wigers=None, cigars=None, bonds=None,
                         framed=False, nested=False,
@@ -3297,6 +3293,7 @@ class SignifyHab(BaseHab):
         return msg
 
 
+    @owned
     def interact(self, *, serder=None, sigers=None, source=None, tsgs=None, lsgs=None,
                           wigers=None, cigars=None, bonds=None,
                           framed=False, nested=False,
@@ -3358,6 +3355,7 @@ class SignifyHab(BaseHab):
         return msg
 
 
+    @owned
     def exchange(self, *, serder=None, save=False, sigers=None, tsgs=None,
                     lsgs=None, wigers=None, cigars=None, bonds=None,
                     framed=False, nested=False, gvrsn=Version, genusify=False,
@@ -3424,6 +3422,7 @@ class SignifyHab(BaseHab):
         return msg
 
 
+    @owned
     def processEvent(self, serder, sigers):
         """Process an event through the local Kevery, re-raising all exceptions.
 
@@ -3448,6 +3447,7 @@ class SignifyHab(BaseHab):
                                             f"pre={self.pre}.")
 
 
+    @owned
     def replyEndRole(self, cid, role=None, eids=None, scheme="", **kwa):
         """Build a reply message stream for endpoint role authorisations.
 
@@ -3552,6 +3552,7 @@ class SignifyGroupHab(SignifyHab):
         super(SignifyGroupHab, self).__init__(**kwa)
 
 
+    @owned
     def incept(self, *, serder, sigers, **kwa):
         """Finish setting up this SignifyGroupHab from a pre-built inception event.
 
@@ -3574,6 +3575,7 @@ class SignifyGroupHab(SignifyHab):
         self.inited = True
 
 
+    @owned
     def processEvent(self, serder, sigers):
         """Process an event through the local Kevery, tolerating missing signatures.
 
@@ -3599,6 +3601,7 @@ class SignifyGroupHab(SignifyHab):
             raise ValidationError(f"Improper Habitat event type={serder.ked['t']} for "
                                          f"pre={self.pre}.")
 
+    @owned
     def rotate(self, *, smids=None, rmids=None, serder=None, sigers=None, **kwa):
         """Perform a rotation operation and update group member lists.
 
@@ -3696,6 +3699,7 @@ class GroupHab(BaseHab):
 
         super(GroupHab, self).__init__(**kwa)
 
+    @owned
     def incept(self, *, code=MtrDex.Blake3_256, transferable=True, isith=None, nsith=None,
              toad=None, wits=None, delpre=None, estOnly=False, DnD=False,
              merfers, migers=None, data=None, kind=Kinds.json, version=Version):
@@ -3797,6 +3801,7 @@ class GroupHab(BaseHab):
 
         self.inited = True
 
+    @owned
     def rotate(self, smids=None, rmids=None, serder=None, framed=False,
                         nested=False, gvrsn=Version, genusify=False, **kwa):
         """Perform a rotation operation and update group member lists.
@@ -3968,6 +3973,7 @@ class GroupHab(BaseHab):
                                indices=[csi],
                                ondices=[pni]))
 
+    @owned
     def witness(self, serder):
         """Group habs cannot act as witnesses.
 

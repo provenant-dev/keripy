@@ -4,15 +4,11 @@ KERI
 tests.app.forwarding module
 
 """
-import time
 from types import SimpleNamespace
 
 import falcon
 import pytest
 from falcon import testing
-
-from hio.base import doing, tyming
-from hio.core import http
 
 from keri import help
 from keri.acdc import (RegBaser, Regery, Registrar, acdcmap,
@@ -23,7 +19,7 @@ from keri.kering import Vrsn_1_0, Vrsn_2_0, Ilks, Roles, Schemes, Kinds
 
 from keri.app import (Mailboxer, ForwardHandler, Poster,
                       StreamPoster, HttpEnd,
-                      openHab, openHby, setupWitness)
+                      openHab, openHby)
 
 from keri.app.forwarding import introduce
 from keri.db import openLMDB, dgKey
@@ -31,6 +27,14 @@ from keri.peer import specialExchange, Exchanger, serializeMessage, verify
 from keri.peer.exchanging import loadParsedNestedSubstreams
 from keri.spac import payloading
 
+from tests.crewing import Recorder, crewing
+
+
+def forwards(stream, version):
+    """The parsed /fwd messages in a stream, which an introduction may precede"""
+    return [parsed for parsed in Parser(version=version).parse(ims=bytearray(stream),
+                                                               processive=False)
+            if parsed.serder.ked.get("r") == "/fwd"]
 
 
 @pytest.mark.parametrize("version", [Vrsn_1_0, Vrsn_2_0])
@@ -134,23 +138,28 @@ def test_introduce_with_destination_receipt(version, transferable):
 @pytest.mark.parametrize("role", [Roles.witness, Roles.mailbox])
 @pytest.mark.parametrize("version, gvrsn", [(Vrsn_1_0, None), (Vrsn_2_0, None),
                                             (Vrsn_2_0, Vrsn_1_0), (Vrsn_2_0, Vrsn_2_0)])
-def test_stream_poster_selects_forwarding_protocol_and_framing(monkeypatch, role, version, gvrsn):
+def test_stream_poster_selects_forwarding_protocol_and_framing(monkeypatch, unused_tcp_port,
+                                                              role, version, gvrsn):
     with openHby(name="sender", temp=True, version=Vrsn_2_0) as hby, \
-            openHab(name="receiver", temp=True) as (_, recp):
+            openHab(name="receiver", temp=True) as (_, recp), \
+            crewing() as crew:
         hab = hby.makeHab(name="sender", version=Vrsn_1_0, kind=Kinds.json)
         event = exchange(sender=hab.pre, route="/echo", attributes=dict(msg="test"),
                          version=Vrsn_1_0, kind=Kinds.json)
         incoming = gvrsn if gvrsn is not None else version
         message = hab.endorse(event, last=False, framed=False, gvrsn=incoming)
         original = Parser(version=incoming).parse(ims=bytearray(message), processive=False)[0]
-        poster = StreamPoster(hby=hby, hab=hab, recp=recp.pre,
-                              topic="echo", version=version if version == Vrsn_1_0 else None)
-        monkeypatch.setattr(hab, "endsFor", lambda pre: {role: {recp.pre: {}}})
+        endpoint = Recorder()
+        crew.http(endpoint.app, unused_tcp_port)
+        url = {Schemes.http: f"http://127.0.0.1:{unused_tcp_port}"}
+        monkeypatch.setattr(hab, "endsFor", lambda pre: {role: {recp.pre: url}})
+        poster = crew.start(StreamPoster, hby=hby, hab=hab, recp=recp.pre,
+                            topic="echo", version=version if version == Vrsn_1_0 else None)
         kwa = dict(gvrsn=gvrsn) if gvrsn is not None else {}
-        poster.send(serder=event, attachment=message[event.size:], **kwa)
-        queued = poster.evts[0]
-        parsed = Parser(version=version).parse(
-            ims=bytearray(queued["serder"].raw + queued["attachment"]), processive=False)
+        crew.get(poster.send(serder=event, attachment=message[event.size:], **kwa))
+        assert len(crew.get(poster.deliver())) == 1
+        delivered, = endpoint.streams()
+        parsed = forwards(delivered, version=version)  # after the introduction
         assert len(parsed) == 1
         assert parsed[0].serder.pvrsn == version
         if version == Vrsn_2_0:
@@ -201,15 +210,34 @@ def test_poster_selects_forwarding_protocol_and_framing(version, gvrsn):
             assert len(parsed[0].ptds) == 1
 
 
-def test_poster_send_queues_gvrsn():
-    with openHab(name="sender", temp=True, version=Vrsn_1_0) as (hby, hab):
-        poster = Poster(hby=hby, version=Vrsn_2_0)
-        event = exchange(sender=hab.pre, route="/echo", attributes=dict(msg="test"),
-                         version=Vrsn_1_0, kind=Kinds.json)
-        poster.send(dest=hab.pre, topic="echo", serder=event, hab=hab, gvrsn=Vrsn_1_0)
-        assert poster.evts[0]["gvrsn"] == Vrsn_1_0
-        poster.send(dest=hab.pre, topic="echo", serder=event, hab=hab)
-        assert "gvrsn" not in poster.evts[1]
+def test_poster_send_forwards_gvrsn(monkeypatch, unused_tcp_port):
+    """The gvrsn given to send is the genus version its attachments are read in,
+    and without one they are read in the poster's own version."""
+    with openHab(name="sender", temp=True, version=Vrsn_1_0) as (hby, hab), \
+            openHab(name="receiver", temp=True) as (_, recp), \
+            crewing() as crew:
+        mailbox = Recorder()
+        crew.http(mailbox.app, unused_tcp_port)
+        url = {Schemes.http: f"http://127.0.0.1:{unused_tcp_port}"}
+        monkeypatch.setattr(hab, "endsFor", lambda pre: {Roles.mailbox: {recp.pre: url}})
+        poster = crew.start(Poster, hby=hby, version=Vrsn_2_0)
+
+        for count, (genus, kwa) in enumerate(((Vrsn_1_0, dict(gvrsn=Vrsn_1_0)),
+                                              (Vrsn_2_0, {})), start=1):
+            event = exchange(sender=hab.pre, route="/echo", attributes=dict(msg=f"test {count}"),
+                             version=Vrsn_1_0, kind=Kinds.json)
+            message = hab.endorse(event, last=False, framed=False, gvrsn=genus)
+            original, = Parser(version=genus).parse(ims=bytearray(message), processive=False)
+            assert crew.get(poster.send(dest=recp.pre, topic="echo", serder=event, hab=hab,
+                                        attachment=message[event.size:], **kwa)) is True
+
+            received = [forward for stream in mailbox.streams()
+                        for forward in forwards(stream, version=Vrsn_2_0)]
+            assert len(received) == count
+            child, = received[-1].nests
+            assert child.serder.raw == event.raw
+            assert [siger.qb64b for siger in child.tsgs[0][3]] == [
+                siger.qb64b for siger in original.tsgs[0][3]]
 
 
 @pytest.mark.parametrize("hab_version", [Vrsn_1_0, Vrsn_2_0])
@@ -228,7 +256,7 @@ def test_essr_wrapper_preserves_explicit_and_default_attachment_version(hab_vers
 
 
 @pytest.mark.parametrize("kind", [Kinds.json, Kinds.cbor, Kinds.mgpk])
-def test_stream_poster_forwards_native_grant_with_registry_proof(monkeypatch, kind):
+def test_stream_poster_forwards_native_grant_with_registry_proof(monkeypatch, unused_tcp_port, kind):
     with openHab(name="issuer", temp=True, version=Vrsn_2_0) as (hby, hab), \
             openHab(name="holder", temp=True, version=Vrsn_2_0) as (rhby, recp), \
             openHab(name="witness", transferable=False, temp=True, version=Vrsn_2_0) as (whby, wit), \
@@ -268,22 +296,22 @@ def test_stream_poster_forwards_native_grant_with_registry_proof(monkeypatch, ki
                          exc=Exchanger(hby=whby, handlers=[ForwardHandler(hby=whby, mbx=mbx)]))
         endpoint = HttpEnd(rxbs=witness.ims, mbx=mbx)
         monkeypatch.setattr(hab, "endsFor", lambda pre: {
-            Roles.witness: {wit.pre: {Schemes.http: "http://127.0.0.1:9999"}}
+            Roles.witness: {wit.pre: {Schemes.http: f"http://127.0.0.1:{unused_tcp_port}"}}
         })
-        postman = StreamPoster(hby=hby, hab=hab, recp=recp.pre,
-                               topic="credential", kind=kind)
-        postman.send(serder=grant, attachment=atc)
-        assert postman.evts[0]["serder"].pvrsn == Vrsn_2_0
-        assert postman.evts[0]["serder"].gvrsn == Vrsn_2_0
-        messengers = postman.deliver()
-        assert len(messengers) == 1
-        requests = list(messengers[0].client.requests)
-        assert len(requests) == 1
-        request = requests[0]
-        assert request["method"] == "PUT"
+        wire = Recorder()  # what the witness is sent, handed to its endpoint below
+        with crewing() as crew:
+            crew.http(wire.app, unused_tcp_port)
+            postman = crew.start(StreamPoster, hby=hby, hab=hab, recp=recp.pre,
+                                 topic="credential", kind=kind)
+            crew.get(postman.send(serder=grant, attachment=atc))
+            assert len(crew.get(postman.deliver())) == 1
+        request, = wire.requests
+        assert request.method == "PUT"
+        forward, = forwards(request.body, version=Vrsn_2_0)
+        assert forward.serder.pvrsn == Vrsn_2_0
+        assert forward.serder.gvrsn == Vrsn_2_0
         req = falcon.Request(testing.create_environ(
-            method="PUT", body=bytes(request["body"]),
-            headers={key: str(value) for key, value in request["headers"].items()}))
+            method="PUT", body=request.body, headers=request.headers))
         rep = falcon.Response()
         endpoint.on_put(req, rep)
         assert rep.status == falcon.HTTP_204
@@ -317,53 +345,53 @@ def test_stream_poster_forwards_native_grant_with_registry_proof(monkeypatch, ki
         assert b"".join(item.qb64b for item in proofs[0]) == blinder.qb64b
 
 
-def test_poster_removes_completed_forwarding_messenger(monkeypatch):
-    with openHab(name="sender", temp=True, version=Vrsn_1_0,
-                 kind=Kinds.json) as (hby, hab), \
-            openHab(name="receiver", temp=True, version=Vrsn_1_0) as (_, recp):
-        messenger = doing.Doer()
-        messenger.msgs = []
-        messenger.idle = False
-        monkeypatch.setattr("keri.app.forwarding.messengerFrom",
-                            lambda **kwa: messenger)
-        poster = Poster(hby=hby)
-        poster.wind(tymth=tyming.Tymist().tymen())
+def test_poster_removes_completed_forwarding_messenger(unused_tcp_port):
+    kwa = dict(version=Vrsn_1_0, kind=Kinds.json)
+    with openHab(name="sender", temp=True, **kwa) as (hby, hab), \
+            openHab(name="receiver", temp=True, **kwa) as (_, recp), \
+            openHab(name="mailbox", temp=True, transferable=False, **kwa) as (_, mbx), \
+            crewing() as crew:
+        # the sender learns that the receiver has a mailbox, and where it is
+        hab.psr.parse(ims=bytearray(recp.msgOwnInception(gvrsn=Vrsn_1_0)))
+        hab.psr.parse(ims=recp.makeEndRole(eid=mbx.pre, role=Roles.mailbox,
+                                           stamp=help.nowIso8601(), gvrsn=Vrsn_1_0, **kwa))
+        hab.psr.parse(ims=mbx.makeLocScheme(url=f"http://127.0.0.1:{unused_tcp_port}",
+                                            scheme=Schemes.http, stamp=help.nowIso8601(),
+                                            gvrsn=Vrsn_1_0, **kwa))
         event = exchange(route="/echo", attributes=dict(msg="test"),
-                         sender=hab.pre, version=Vrsn_1_0, kind=Kinds.json)
+                         sender=hab.pre, **kwa)
         attachment = hab.endorse(event, last=False, framed=False,
                                  gvrsn=Vrsn_1_0)
         del attachment[:event.size]
-        forward = poster.forward(
-            hab=hab,
-            ends={recp.pre: {Schemes.tcp: "tcp://127.0.0.1:5631"}},
-            recp=recp.pre,
-            serder=event,
-            atc=attachment,
-            topic="echo",
-        )
 
-        next(forward)
-        assert messenger in poster.doers
-        messenger.idle = True
-        with pytest.raises(StopIteration):
-            next(forward)
-        assert messenger not in poster.doers
+        poster = crew.start(Poster, hby=hby)
+        assert crew.running("Messenger") == 0
+        sending = poster.send(src=hab.pre, dest=recp.pre, topic="echo",
+                              serder=event, attachment=attachment)
+
+        # nobody listens at the mailbox yet, so the messenger keeps trying
+        crew.wait(lambda: crew.running("Messenger") == 1, what="messenger at work")
+        assert crew.pending(sending)
+
+        mailbox = Recorder()
+        crew.http(mailbox.app, unused_tcp_port)
+        assert crew.get(sending) is True
+        assert mailbox.requests
+        crew.wait(lambda: crew.running("Messenger") == 0, what="messenger removed")
 
 
 def test_postman(seeder, witnessPorter):
     with openHab(name="test", transferable=True, temp=True, version=Vrsn_1_0, kind=Kinds.json) as (hby, hab), \
             openHby(name="wes", salt=Salter(raw=b'wess-the-witness').qb64, temp=True, version=Vrsn_1_0) as wesHby, \
-            openHby(name="repTest", temp=True, version=Vrsn_1_0) as recpHby:
+            openHby(name="repTest", temp=True, version=Vrsn_1_0) as recpHby, \
+            crewing() as crew:
 
         witnessPorts, witnessUrls = witnessPorter("wes")
         mbx = Mailboxer(name="wes", temp=True)
-        wesDoers = setupWitness(alias="wes",
-                                hby=wesHby,
-                                mbx=mbx,
-                                tcpPort=witnessPorts["wes"]["tcp"],
-                                httpPort=witnessPorts["wes"]["http"],
-                                version=Vrsn_1_0, kind=Kinds.json)
-        wesHab = wesHby.habByName("wes")
+        wesHab = crew.witness(alias="wes", hby=wesHby, mbx=mbx,
+                              tcpPort=witnessPorts["wes"]["tcp"],
+                              httpPort=witnessPorts["wes"]["http"],
+                              version=Vrsn_1_0, kind=Kinds.json).hab
         seeder.seedWitEnds(hby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
         seeder.seedWitEnds(wesHby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
         seeder.seedWitEnds(recpHby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
@@ -387,7 +415,7 @@ def test_postman(seeder, witnessPorter):
         kvy.processEscrows()
         assert recpHab.pre in kvy.kevers
 
-        pman = Poster(hby=hby)
+        pman = crew.start(Poster, hby=hby)
 
         exn = exchange(route="/echo",
                                      attributes=dict(msg="test"),
@@ -395,29 +423,17 @@ def test_postman(seeder, witnessPorter):
                                      version=Vrsn_1_0, kind=Kinds.json)
         atc = hab.endorse(exn, last=False, framed=False, gvrsn=Vrsn_1_0)
         del atc[:exn.size]
-        pman.send(src=hab.pre,
-                  dest=recpHab.pre,
-                  topic="echo",
-                  serder=exn,
-                  attachment=atc)
+        assert crew.get(pman.send(src=hab.pre,
+                                  dest=recpHab.pre,
+                                  topic="echo",
+                                  serder=exn,
+                                  attachment=atc)) is True
+        crew.wait(lambda: crew.running("Messenger") == 0, what="messenger removed")
+        assert crew.alive(pman)  # only the delivery worker remains
 
-        doers = wesDoers + [pman]
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(tock=tock, limit=limit, doers=doers)
-        doist.enter()
-
-        tymer = tyming.Tymer(tymth=doist.tymen(), duration=doist.limit)
-
-        while not tymer.expired:
-            doist.recur()
-            time.sleep(doist.tock)
-
-        assert doist.limit == limit
-
-        assert pman.sent(exn.said)
-        assert len(pman.doers) == 1  # only the delivery worker remains
-        doist.exit()
+        # the witness answers the request before it has stored the message
+        crew.wait(lambda: list(mbx.cloneTopicIter(topic=recpHab.pre + "/echo")),
+                  what="message in the mailbox")
 
         msgs = []
         for _, topic, msg in mbx.cloneTopicIter(topic=recpHab.pre + "/echo"):
@@ -610,14 +626,14 @@ def test_forward_handler():
 
 def test_essr_stream(seeder, unused_tcp_port):
     with openHab(name="test", transferable=True, temp=True, version=Vrsn_1_0, kind=Kinds.json) as (hby, hab), \
-            openHab(name="recp", transferable=True, temp=True, version=Vrsn_1_0, kind=Kinds.json) as (recpHby, recpHab):
+            openHab(name="recp", transferable=True, temp=True, version=Vrsn_1_0, kind=Kinds.json) as (recpHby, recpHab), \
+            crewing() as crew:
 
         httpPort = unused_tcp_port
         app = falcon.App()
         httpEnd = HttpEnd(rxbs=recpHab.psr.ims)
         app.add_route("/", httpEnd)
-        server = http.Server(port=httpPort, app=app)
-        httpServerDoer = http.ServerDoer(server=server)
+        crew.http(app, httpPort)
 
         kvy = Kevery(db=hab.db)
         Parser(version=Vrsn_1_0).parseOne(recpHab.msgOwnEvent(sn=0, framed=True, gvrsn=Vrsn_1_0),
@@ -643,7 +659,7 @@ def test_essr_stream(seeder, unused_tcp_port):
                                           kind=Kinds.json, gvrsn=Vrsn_1_0))
         hab.psr.parse(ims=msgs)
 
-        postman = StreamPoster(hby=hby, hab=hab, recp=recpHab.pre, essr=True)
+        postman = crew.start(StreamPoster, hby=hby, hab=hab, recp=recpHab.pre, essr=True)
 
         # Test chunking
         saids = []
@@ -655,24 +671,11 @@ def test_essr_stream(seeder, unused_tcp_port):
             atc = hab.endorse(exn, last=False, framed=False, gvrsn=Vrsn_1_0)
             del atc[:exn.size]
 
-            postman.send(exn, atc)
+            crew.get(postman.send(exn, atc))
             saids.append(exn.said)
 
-        doers = [httpServerDoer, doing.DoDoer(doers=postman.deliver())]
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(tock=tock, limit=limit, doers=doers)
-        doist.enter()
-
-        tymer = tyming.Tymer(tymth=doist.tymen(), duration=doist.limit)
-
-        while not tymer.expired:
-            doist.recur()
-            time.sleep(doist.tock)
-
-        assert doist.limit == limit
-
-        doist.exit()
+        replies = crew.get(postman.deliver())
+        assert [reply.status for reply in replies] == [204, 204]  # sent in two chunks
 
         recpHby.psr.parse()  # ims already populated from http server
 
@@ -720,14 +723,15 @@ def test_essr_stream(seeder, unused_tcp_port):
 def test_essr_mbx(seeder, witnessPorter):
     with openHab(name="test", transferable=True, temp=True, version=Vrsn_1_0, kind=Kinds.json) as (hby, hab), \
             openHby(name="wes", salt=Salter(raw=b'wess-the-witness').qb64, temp=True, version=Vrsn_1_0) as wesHby, \
-            openHby(name="repTest", temp=True, version=Vrsn_1_0) as recpHby:
+            openHby(name="repTest", temp=True, version=Vrsn_1_0) as recpHby, \
+            crewing() as crew:
 
         witnessPorts, witnessUrls = witnessPorter("wes")
         mbx = Mailboxer(name="wes", temp=True)
-        wesDoers = setupWitness(alias="wes", hby=wesHby, mbx=mbx,
-                                tcpPort=witnessPorts["wes"]["tcp"],
-                                httpPort=witnessPorts["wes"]["http"], version=Vrsn_1_0, kind=Kinds.json)
-        wesHab = wesHby.habByName("wes")
+        wesHab = crew.witness(alias="wes", hby=wesHby, mbx=mbx,
+                              tcpPort=witnessPorts["wes"]["tcp"],
+                              httpPort=witnessPorts["wes"]["http"],
+                              version=Vrsn_1_0, kind=Kinds.json).hab
         seeder.seedWitEnds(hby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
         seeder.seedWitEnds(wesHby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
         seeder.seedWitEnds(recpHby.db, witHabs=[wesHab], witnessUrls=witnessUrls, version=Vrsn_1_0, kind=Kinds.json)
@@ -754,7 +758,7 @@ def test_essr_mbx(seeder, witnessPorter):
         kvy.processEscrows()
         assert hab.pre in recpKvy.kevers
 
-        postman = StreamPoster(hby=hby, hab=hab, recp=recpHab.pre, topic="echo", essr=True)
+        postman = crew.start(StreamPoster, hby=hby, hab=hab, recp=recpHab.pre, topic="echo", essr=True)
 
         # Test chunking
         saids = []
@@ -766,24 +770,13 @@ def test_essr_mbx(seeder, witnessPorter):
             atc = hab.endorse(exn, last=False, framed=False, gvrsn=Vrsn_1_0)
             del atc[:exn.size]
 
-            postman.send(exn, atc)
+            crew.get(postman.send(exn, atc))
             saids.append(exn.said)
 
-        doers = wesDoers + [doing.DoDoer(doers=postman.deliver())]
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(tock=tock, limit=limit, doers=doers)
-        doist.enter()
-
-        tymer = tyming.Tymer(tymth=doist.tymen(), duration=doist.limit)
-
-        while not tymer.expired:
-            doist.recur()
-            time.sleep(doist.tock)
-
-        assert doist.limit == limit
-
-        doist.exit()
+        replies = crew.get(postman.deliver())
+        assert [reply.status for reply in replies] == [204, 204]  # sent in two chunks
+        crew.wait(lambda: len(list(wesHby.db.essrs.getTopItemIter())) == 2,
+                  what="both chunks at the witness")
 
         iter = wesHby.db.exns.getTopItemIter()
         essrSaidA, essrSerderA = next(iter)

@@ -3,13 +3,14 @@
 tests.vdr.test_credentialing module
 
 """
-from keri.kering import Ilks, ValidationError, Vrsn_1_0, Vrsn_2_0, Kinds, Roles
+from keri.kering import Ilks, ValidationError, Vrsn_1_0, Vrsn_2_0, Kinds, Roles, Schemes
 
 from keri.core import (Number, Saider, Diger, SerderKERI, SealEvent, TraitDex,
                        Seqner, Aggor, Noncer, MtrDex, Saids, Prefixer, Parser)
 
 from keri.acdc import acdcagg
 from keri.acdc.messaging import acgSchemaDefault
+from keri.app.agenting import WitnessPublisher
 from keri.app import openKS, openHab, StreamPoster, ForwardHandler, Mailboxer
 from keri.db import openDB, openLMDB
 from keri.help import helping
@@ -17,13 +18,14 @@ from keri.peer import Exchanger
 from keri.vc import credential
 from keri.vdr import Credentialer, Regery, Registrar, sendArtifacts
 from keri.vdr.credentialing import sendCredential
-from keri.vdr.eventing import incept
+from keri.vdr.eventing import Tevery, incept
 
+from tests.crewing import Recorder, StandIn, crewing
 from tests.vdr import buildHab
 
 
 
-def test_v1_registry_version_across_lifecycle_with_v2_identifier(monkeypatch):
+def test_v1_registry_version_across_lifecycle_with_v2_identifier(monkeypatch, unused_tcp_port):
     with openDB(temp=True) as db, openKS(temp=True) as kpr:
         hby, hab = buildHab(db, kpr)
         for registry_type in ("standard", "signify"):
@@ -117,17 +119,24 @@ def test_v1_registry_version_across_lifecycle_with_v2_identifier(monkeypatch):
                 rgy.reger.logCred(creder, Prefixer(qb64=hab.pre),
                                   Number(num=anchor.sn), Diger(qb64=anchor.said))
                 monkeypatch.setattr(hab, "endsFor", lambda pre: {
-                    Roles.witness: {hab.pre: {}}
+                    Roles.witness: {hab.pre: {Schemes.http: f"http://127.0.0.1:{unused_tcp_port}"}}
                 })
-                postman = StreamPoster(hby=hby, hab=hab, recp=hab.pre,
-                                       topic="credential", version=Vrsn_2_0)
-                sendCredential(hby, hab, rgy.reger, postman, creder, hab.pre)
+                witness = Recorder()
+                with crewing() as crew:
+                    crew.http(witness.app, unused_tcp_port)
+                    postman = crew.start(StreamPoster, hby=hby, hab=hab, recp=hab.pre,
+                                         topic="credential", version=Vrsn_2_0)
+                    sendCredential(hby, hab, rgy.reger, postman, creder, hab.pre)
+                    assert len(crew.get(postman.deliver())) == 1
                 with openLMDB(cls=Mailboxer, name="artifacts") as mbx:
                     exc = Exchanger(hby=hby, handlers=[ForwardHandler(hby=hby, mbx=mbx)])
                     parser = Parser(kvy=hby.kvy, exc=exc, version=Vrsn_2_0)
-                    for evt in postman.evts:
-                        parser.parse(ims=bytearray(evt["serder"].raw + evt["attachment"]))
-                        assert exc.complete(evt["serder"].said)
+                    stream, = witness.streams()
+                    forwards = [parsed.serder.said for parsed in Parser(version=Vrsn_2_0).parse(
+                        ims=bytearray(stream), processive=False) if parsed.serder.ked.get("r") == "/fwd"]
+                    parser.parse(ims=stream)
+                    assert forwards
+                    assert all(exc.complete(said) for said in forwards)
                     carried = {}
                     for _, _, msg in mbx.cloneTopicIter(topic=f"{hab.pre}/credential"):
                         child = Parser().parse(ims=bytearray(msg), processive=False)[0]
@@ -269,15 +278,12 @@ def test_tmse():
                            val=(prefixer, number, diger))
         assert len(rgy.reger.tmse.get(keys=(vcdig, rnum_rev.huge, rev.said))) == 1
 
-    # processMultisigEscrow is a no-op when counselor.complete is False
+    # processMultisigEscrow is a no-op until the multisig event is complete
     with openDB(temp=True) as db, openKS(temp=True) as kpr:
         hby, hab = buildHab(db, kpr)
         rgy = Regery(hby=hby, name="test", temp=True)
 
-        class _NeverComplete:
-            def complete(self, *a, **kw): return False
-
-        registrar = Registrar(hby=hby, rgy=rgy, counselor=_NeverComplete())
+        registrar = Registrar(hby=hby, rgy=rgy, counselor=None)
         reg = rgy.makeRegistry(name="tmse_noop", prefix=hab.pre, noBackers=True, version=Vrsn_1_0, kind=Kinds.json)
         rnum = Number(num=0)
         prefixer = hab.kever.prefixer
@@ -290,16 +296,12 @@ def test_tmse():
         assert rgy.reger.tmse.get(keys=(reg.regk, rnum.huge, reg.regd)) != []
         assert rgy.reger.tede.get(keys=(reg.regk, rnum.huge)) == []
 
-    # processMultisigEscrow drains tmse and seeds tede when complete
+    # processMultisigEscrow drains tmse and seeds tede when the multisig event is complete
     with openDB(temp=True) as db, openKS(temp=True) as kpr:
         hby, hab = buildHab(db, kpr)
         rgy = Regery(hby=hby, name="test", temp=True)
 
-        registrar = Registrar(
-            hby=hby,
-            rgy=rgy,
-            counselor=type("C", (), {"complete": lambda self, *a, **kw: True})()
-        )
+        registrar = Registrar(hby=hby, rgy=rgy, counselor=None)
 
         reg = rgy.makeRegistry(name="tmse_drain", prefix=hab.pre, noBackers=True, version=Vrsn_1_0, kind=Kinds.json)
         rnum = Number(num=0)
@@ -307,27 +309,26 @@ def test_tmse():
         number = Number(num=1)
         diger = Diger(qb64=hab.kever.serder.said)
 
+        hby.db.cgms.put(keys=(prefixer.qb64, number.qb64), val=diger)  # as Counselor does
         rgy.reger.tmse.add(keys=(reg.regk, rnum.huge, reg.regd), val=(prefixer, number, diger))
         registrar.processMultisigEscrow()
 
         assert rgy.reger.tmse.get(keys=(reg.regk, rnum.huge, reg.regd)) == []
         assert len(rgy.reger.tede.get(keys=(reg.regk, rnum.huge))) == 1
 
-    # processMultisigEscrow drops entry on ValidationError
+    # processMultisigEscrow drops entry when another event completed at its sn
     with openDB(temp=True) as db, openKS(temp=True) as kpr:
         hby, hab = buildHab(db, kpr)
         rgy = Regery(hby=hby, name="test", temp=True)
 
-        class _RaisesValidation:
-            def complete(self, *a, **kw): raise ValidationError("bad")
-
-        registrar = Registrar(hby=hby, rgy=rgy, counselor=_RaisesValidation())
+        registrar = Registrar(hby=hby, rgy=rgy, counselor=None)
         reg = rgy.makeRegistry(name="tmse_valerr", prefix=hab.pre, noBackers=True, version=Vrsn_1_0, kind=Kinds.json)
         rnum = Number(num=0)
         prefixer = hab.kever.prefixer
         number = Number(num=1)
         diger = Diger(qb64=hab.kever.serder.said)
 
+        hby.db.cgms.put(keys=(prefixer.qb64, number.qb64), val=Diger(ser=b"other"))
         rgy.reger.tmse.add(keys=(reg.regk, rnum.huge, reg.regd), val=(prefixer, number, diger))
         registrar.processMultisigEscrow()
 
@@ -339,11 +340,7 @@ def test_tede():
         hby, hab = buildHab(db, kpr)
         rgy = Regery(hby=hby, name="test", temp=True)
 
-        registrar = Registrar(
-            hby=hby,
-            rgy=rgy,
-            counselor=type("C", (), {"complete": lambda self, *a, **kw: True})()
-        )
+        registrar = Registrar(hby=hby, rgy=rgy, counselor=None)
 
         prefixer = hab.kever.prefixer
         diger_hab = Diger(qb64=hab.kever.serder.said)
@@ -371,11 +368,10 @@ def test_tede():
 
         rgy.reger.tmse.add(keys=(reg_ms.regk, rnum.huge, reg_ms.regd),
                            val=(prefixer, number_ms, diger_hab))
+        hby.db.cgms.put(keys=(prefixer.qb64, number_ms.qb64), val=diger_hab)  # as Counselor does
         registrar.processMultisigEscrow()
 
         assert len(rgy.reger.tede.get(keys=(reg_ms.regk, rnum.huge))) == 1
-
-        registrar.counselor = type("C", (), {"complete": lambda self, *a, **kw: False})()
 
         # processDisseminationEscrow is a no-op when tels has no digest
         reg_noop = rgy.makeRegistry(name="diss_noop", prefix=hab.pre, noBackers=True, version=Vrsn_1_0, kind=Kinds.json)
@@ -396,12 +392,12 @@ def test_tede():
                              saider=Saider(qb64=rotser.said))
         rgy.reger.tede.add(keys=(reg_drain.regk, rnum.huge), val=(prefixer, number_pwe, diger_hab))
 
-        before = len(registrar.witPub.msgs)
+        witPub = registrar._named[WitnessPublisher] = StandIn()
         registrar.processDisseminationEscrow()
 
         assert rgy.reger.tede.get(keys=(reg_drain.regk, rnum.huge)) == []
         assert rgy.reger.ctel.get(keys=(reg_drain.regk, rnum.huge)) is not None
-        assert len(registrar.witPub.msgs) == before + 1
+        assert [name for name, _ in witPub.calls] == ["publish"]
 
 
 def test_escrow_suber_klas():
@@ -619,3 +615,34 @@ if __name__ == "__main__":
     test_tmse()
     test_tede()
     test_escrow_suber_klas()
+
+
+def test_local_event_stays_in_escrow_until_anchored():
+    """A processor of nonlocal events, such as that of a MailboxDirector, that comes
+    first must leave a local event in escrow, both before and after it is anchored"""
+    with openHab(name="issuer", temp=True, salt=b'0123456789abcdef', transferable=True,
+                 version=Vrsn_1_0, kind=Kinds.json) as (hby, hab):
+        rgy = Regery(hby=hby, name="issuer", temp=True)
+        other = Tevery(reger=rgy.reger, db=hby.db, local=False)
+        try:
+            registry = rgy.makeRegistry(name="reg", prefix=hab.pre)
+            serder = registry.vcp
+            digs = [dig for _, _, dig in rgy.reger.taes.getAllItemIter()]
+            assert digs == [serder.said]
+
+            other.processEscrows()
+            assert [dig for _, _, dig in rgy.reger.taes.getAllItemIter()] == digs
+
+            hab.interact(data=[dict(i=serder.pre, s=serder.snh, d=serder.said)], framed=True)
+            registry.anchorMsg(pre=serder.pre, regd=serder.said,
+                               seqner=Number(num=hab.kever.sn),
+                               saider=Diger(qb64=hab.kever.serder.said))
+
+            other.processEscrows()
+            assert [dig for _, _, dig in rgy.reger.taes.getAllItemIter()] == digs
+
+            rgy.processEscrows()
+            assert [*rgy.reger.taes.getAllItemIter()] == []
+            assert rgy.reger.tels.get(keys=registry.regk, on=0) is not None
+        finally:
+            rgy.close()

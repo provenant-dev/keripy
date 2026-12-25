@@ -2,8 +2,8 @@
 """
 keri.vc.walleting module
 """
-from hio.base import doing
-from hio.help import ogler
+from ..acting import Actor
+from ..help import ogler
 
 logger = ogler.getLogger()
 
@@ -42,75 +42,51 @@ class Wallet:
         return creds
 
 
-class WalletDoer(doing.DoDoer):
-    """ DoDoer for process escrows and cues associated with a wallet"""
+class WalletActor(Actor):
+    """ Processes the escrows and cues of the verifier associated with a wallet"""
 
-    def __init__(self, hby, verifier, **kwa):
-        """ Waller doer processes the verifier cues and escrows for an Enterprise Wallet
+    Period = 0.25  # seconds between processing escrows
+
+    def __init__(self, hby, verifier):
+        """
+        Initialize instance.
 
         Parameters:
-            hab (Habitat): is the local environment associate with this wallet
-            verifier (Verifier): is the verifier that processes and stores credentials"""
-
+            hby (Habery): database environment
+            verifier (Verifier): source of escrows and cues"""
+        super().__init__(db=hby.db)
+        self.hby = hby
         self.verifier = verifier
 
-        doers = [doing.doify(self.escrowDo)]
-        from ..app import WitnessInquisitor, TCPMessenger  # dynamic to avoid circular
+    @property
+    def witq(self):
+        """Proxy of WitnessInquisitor that sends queries"""
+        from ..app import WitnessInquisitor  # dynamic to avoid circular
+        return self.child(WitnessInquisitor, hby=self.hby)
 
-        self.witq = WitnessInquisitor(hby=hby, klas=TCPMessenger)
+    def opened(self):
+        self.verifier.cues.subscribe(self.me.cue)
+        self.sweep()
 
-        super(WalletDoer, self).__init__(doers=doers, **kwa)
+    def closed(self):
+        self.verifier.cues.subscribe(None)
 
-    def escrowDo(self, tymth, tock=0.0, **kwa):
-        """ Processes the escrows for group icp, rot and ixn request messages.
+    def sweep(self):
+        """Process escrows, again after .Period seconds"""
+        self.step(self.verifier.processEscrows)
+        self.later(self.Period, self.sweep)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list
-
-        Returns:
-            Doist: doifiable Doist compatible generator method"""
-        # start enter context
-        self.wind(tymth)
-        self.tock = tock
-        yield self.tock
-
-        while True:
-            self.verifier.processEscrows()
-            yield self.tock
-
-    def verifierDo(self, tymth, tock=0.0):
-        """ Process cues from Verifier coroutine
+    def cue(self, cue):
+        """Handle one cue of the verifier
 
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value"""
-        self.wind(tymth)
-        self.tock = tock
-        yield self.tock
-
-        while True:
-            while self.verifier.cues:
-                cue = self.verifier.cues.popleft()
-                cueKin = cue["kin"]
-
-                if cueKin == "saved":
-                    creder = cue["creder"]
-
-                    logger.info("Credential: %s, Schema: %s,  Saved", creder.said, creder.schema)
-                    logger.info(creder.pretty())
-
-                elif cueKin == "query":
-                    qargs = cue["q"]
-                    self.witq.query(**qargs)
-
-                elif cueKin == "telquery":
-                    qargs = cue["q"]
-                    self.witq.telquery(**qargs)
-                yield self.tock
-            yield self.tock
+            cue (dict): of kind "saved", "query" or "telquery" """
+        match cue["kin"]:
+            case "saved":
+                creder = cue["creder"]
+                logger.info("Credential: %s, Schema: %s,  Saved", creder.said, creder.schema)
+                logger.info(creder.pretty())
+            case "query":
+                self.witq.query.defer(**cue["q"])
+            case "telquery":
+                self.witq.telquery.defer(**cue["q"])

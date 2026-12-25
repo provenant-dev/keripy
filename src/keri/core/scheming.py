@@ -13,7 +13,7 @@ import referencing
 import referencing.exceptions
 import referencing.jsonschema
 
-from hio.help import ogler
+from ..help import ogler
 
 from .coring import MtrDex, Kinds, Saider, Saids, dumps
 from ..kering import ValidationError, DeserializeError

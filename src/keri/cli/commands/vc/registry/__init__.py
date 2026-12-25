@@ -6,6 +6,6 @@ keri.app.cli.commands.vc.registry package
 
 """
 
-from .incept import RegistryInceptor
+from .incept import inceptRegistry
 from .list import list_registries
-from .status import registryStatus, RegistryStatusor
+from .status import registryStatus, printRegistry

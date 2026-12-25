@@ -5,5 +5,5 @@ keri.app.cli.commands.delegate Package
 
 """
 
-from .confirm import ConfirmDoer
-from .request import RequestDoer
+from .confirm import Confirmer
+from .request import resend

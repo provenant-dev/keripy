@@ -6,10 +6,9 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import setupHby, Parsery, parseVersion
+from ...common import setupHby, Parsery, parseVersion, closing, flush
 
 from ....kering import ConfigurationError, Kinds, Version, Vrsn_1_0
 from ....app import (GroupHab, Multiplexor, MailboxDirector,
@@ -38,104 +37,74 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def add_end(args):
-    """ Command line tool for adding endpoint role authorizations
+    """ Command line tool for adding endpoint role authorizations """
+    addRole(name=args.name, base=args.base, alias=args.alias, bran=args.bran, role=args.role,
+            eid=args.eid, timestamp=args.time, version=args.version)
 
+
+def addRole(name, base, alias, bran, role, eid, timestamp=None, version=None):
+    """ Create a signed endpoint role authorization, wait until it is accepted and send
+    it to the witnesses
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the local identifier that authorizes
+        bran (str): passcode of the keystore
+        role (str): to authorize eid in
+        eid (str): qb64 identifier prefix of the endpoint provider
+        timestamp (str|None): ISO 8601 datetime of the authorization. None means now
+        version (Versionage|None): protocol version of messages
     """
-    ld = RoleDoer(name=args.name,
-                  base=args.base,
-                  alias=args.alias,
-                  bran=args.bran,
-                  role=args.role,
-                  eid=args.eid,
-                  timestamp=args.time,
-                  version=args.version)
-    return [ld]
+    replyKwargs = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
 
-
-class RoleDoer(doing.DoDoer):
-
-    def __init__(self, name, base, alias, bran, role, eid, timestamp=None, version=None):
-        self.role = role
-        self.eid = eid
-        self.timestamp = timestamp
-        self.version = version
-        self.replyKwargs = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
-
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.hab = self.hby.habByName(alias)
-        self.witpub = WitnessPublisher(hby=self.hby)
-        self.postman = Poster(hby=self.hby, version=version, kind=Kinds.json)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        self.mux = mux
-        exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(exc, mux)
-
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"], exc=exc,
-                              **self.replyKwargs)
-
-        if self.hab is None:
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        hab = hby.habByName(alias)
+        if hab is None:
             raise ConfigurationError(f"unknown alias={alias}")
 
-        self.toRemove = [self.witpub, self.postman, mbx]
+        witpub = WitnessPublisher.start(hby=hby).proxy()
+        postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
+        mux = Multiplexor(hby, notifier=Notifier(hby))
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(exc, mux)
 
-        super(RoleDoer, self).__init__(doers=self.toRemove + [doing.doify(self.roleDo)])
+        data = dict(cid=hab.pre, role=role, eid=eid)
+        msg = hab.reply(route="/end/role/add", data=data, stamp=timestamp, **replyKwargs)
 
-    def roleDo(self, tymth, tock=0.0, **kwa):
-        """ Export any end reply messages previous saved for the provided AID
+        parser = Parser(version=version if version is not None else Version)
+        parser.parse(ims=bytes(msg), kvy=hab.kvy, rvy=hab.rvy)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        data = dict(cid=self.hab.pre, role=self.role, eid=self.eid)
-
-        route = "/end/role/add"
-        msg = self.hab.reply(route=route, data=data, stamp=self.timestamp, **self.replyKwargs)
-
-        parser_version = self.version if self.version is not None else Version
-        parser = Parser(version=parser_version)
-        parser.parse(ims=bytes(msg), kvy=self.hab.kvy, rvy=self.hab.rvy)
-
-        if isinstance(self.hab, GroupHab):
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+        sendings = []
+        if isinstance(hab, GroupHab):
+            smids = hab.db.signingMembers(pre=hab.pre)
+            smids.remove(hab.mhab.pre)
 
             for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigRpyExn(ghab=self.hab, rpy=msg,
+                exn, atc = multisigRpyExn(ghab=hab, rpy=msg,
                                           version=Vrsn_1_0, kind=Kinds.json)
+
+                # log own proposal so that it counts with those of the others
                 local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + atc),
                                                         framed=True,
                                                         processive=False)[0]
-                self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                      tsgs=local.tsgs, cigars=local.cigars,
-                                      essrs=local.essrs)
-                self.mux.add(local.serder)
-                self.postman.send(src=self.hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+                exc.logEvent(serder=local.serder, pathed=local.ptds,
+                             tsgs=local.tsgs, cigars=local.cigars,
+                             essrs=local.essrs)
+                mux.add(local.serder)
+                sendings.append(postman.send(src=hab.mhab.pre,
+                                             dest=recp,
+                                             topic="multisig",
+                                             serder=exn,
+                                             attachment=atc))
 
-        while not self.hab.loadEndRole(cid=self.hab.pre, role=self.role, eid=self.eid, gvrsn=self.version):
-            yield self.tock
+        # only now, so that proposals of the others for the same event count as approved
+        MailboxDirector.start(hby=hby, topics=["/receipt", "/multisig", "/replay"], exc=exc,
+                              **replyKwargs)
 
-        self.witpub.msgs.append(dict(pre=self.hab.pre, msg=bytes(msg)))
+        hby.until(lambda: hab.loadEndRole(cid=hab.pre, role=role, eid=eid, gvrsn=version))
 
-        while not self.witpub.cues:
-            yield self.tock
+        witpub.publish(pre=hab.pre, msg=bytes(msg)).get()
+        flush(*sendings)
 
-        print(f"End role authorization added for role {self.role}")
-
-        self.remove(self.toRemove)
-        return
+        print(f"End role authorization added for role {role}")

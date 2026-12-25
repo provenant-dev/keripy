@@ -226,6 +226,9 @@ class WebDBer:
         stores: Declared store names exposed for inspection and tests.
     """
 
+    scribe = None  # no threads in browser so no Scribe
+    master = None
+
     def __init__(self, *, name: str, stores: dict[str, SubDb]):
         self.name = name
         self.env = WebEnv(self)

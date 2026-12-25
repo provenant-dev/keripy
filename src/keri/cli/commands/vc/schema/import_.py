@@ -7,11 +7,10 @@ keri.kli.commands.vc.schema module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from .....help import ogler
 
 from .....kering import ConfigurationError, ValidationError
-from ....common import setupHby
+from ....common import setupHby, closing
 from .....core import Schemer
 
 logger = ogler.getLogger()
@@ -30,58 +29,36 @@ def import_schema(args):
     """ Command line handler for importing ACDC JSON schema files
 
     """
-    idoer = ImportDoer(name=args.name,
-                       base=args.base,
-                       bran=args.bran,
-                       schema=args.schema)
-    return [idoer]
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran)) as hby:
+        importSchema(hby, args.schema)
 
 
-class ImportDoer(doing.DoDoer):
+def importSchema(hby, path):
+    """ Import ACDC JSON schema file into the schema database
 
-    def __init__(self, name, base, bran, schema):
-        self.schemaPath = schema
-        self.hby = setupHby(name=name, base=base, bran=bran)
+    Parameters:
+        hby (Habery): to import into
+        path (str): of the file
 
-        doers = [doing.doify(self.importDo)]
+    """
+    try:
+        # Read the schema file
+        with open(path, 'rb') as f:
+            raw = f.read()
 
-        super(ImportDoer, self).__init__(doers=doers)
+        # Create Schemer instance which validates the schema
+        schemer = Schemer(raw=raw)
 
-    def importDo(self, tymth, tock=0.0, **kwa):
-        """ Import ACDC JSON schema file into the schema database
+        # Store the schema in the database
+        hby.db.schema.pin(keys=(schemer.said,), val=schemer)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+        print(f"Schema successfully imported with SAID: {schemer.said}")
 
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        try:
-            # Read the schema file
-            with open(self.schemaPath, 'rb') as f:
-                raw = f.read()
-
-            # Create Schemer instance which validates the schema
-            schemer = Schemer(raw=raw)
-
-            # Store the schema in the database
-            self.hby.db.schema.pin(keys=(schemer.said,), val=schemer)
-
-            print(f"Schema successfully imported with SAID: {schemer.said}")
-
-        except FileNotFoundError:
-            raise ConfigurationError(f"Schema file not found: {self.schemaPath}")
-        except json.JSONDecodeError as e:
-            raise ConfigurationError(f"Invalid JSON in schema file: {e}")
-        except ValidationError as e:
-            raise ConfigurationError(f"Schema validation failed: {e}")
-        except Exception as e:
-            raise ConfigurationError(f"Error importing schema: {e}")
+    except FileNotFoundError:
+        raise ConfigurationError(f"Schema file not found: {path}")
+    except json.JSONDecodeError as e:
+        raise ConfigurationError(f"Invalid JSON in schema file: {e}")
+    except ValidationError as e:
+        raise ConfigurationError(f"Schema validation failed: {e}")
+    except Exception as e:
+        raise ConfigurationError(f"Error importing schema: {e}")

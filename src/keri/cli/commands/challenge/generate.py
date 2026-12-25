@@ -6,8 +6,7 @@ keri.kli.commands module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 from mnemonic import mnemonic
 
 
@@ -29,14 +28,10 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    kwa = dict(args=args)
-    return [doing.doify(generate, **kwa)]
+    generate(args)
 
 
-def generate(tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
+def generate(args):
     generateWords(args.strength, args.out)
     return True
 

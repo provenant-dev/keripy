@@ -12,8 +12,7 @@ import lmdb
 import semver
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ..help import ogler
 
 from keri import __version__
 from .dbing import LMDBer, dgKey, openLMDB
@@ -2162,64 +2161,3 @@ class Baser(LMDBer):
 
             yield serder  # event as Serder
 
-
-class BaserDoer(doing.Doer):
-    """
-    Basic Baser Doer ( LMDB Database )
-
-    Attributes:  (inherited)
-        done (bool): completion state:
-            True means completed
-            Otherwise incomplete. Incompletion maybe due to close or abort.
-
-    Attributes:
-        .baser is Baser or LMDBer subclass
-
-    Properties:  (inherited)
-        .tyme is float relative cycle time of associated Tymist .tyme obtained
-            via injected .tymth function wrapper closure.
-        .tymth is function wrapper closure returned by Tymist .tymeth() method.
-            When .tymth is called it returns associated Tymist .tyme.
-            .tymth provides injected dependency on Tymist tyme base.
-        .tock is float, desired time in seconds between runs or until next run,
-                 non negative, zero means run asap
-
-    Properties:
-
-    Methods:
-        .wind  injects ._tymth dependency from associated Tymist to get its .tyme
-        .__call__ makes instance callable
-            Appears as generator function that returns generator
-        .do is generator method that returns generator
-        .enter is enter context action method
-        .recur is recur context action method or generator method
-        .exit is exit context method
-        .close is close context method
-        .abort is abort context method
-
-    Hidden:
-       ._tymth is injected function wrapper closure returned by .tymen() of
-            associated Tymist instance that returns Tymist .tyme. when called.
-       ._tock is hidden attribute for .tock property
-    """
-
-    def __init__(self, baser, **kwa):
-        """
-        Inherited Parameters:
-           tymist is Tymist instance
-           tock is float seconds initial value of .tock
-
-        Parameters:
-           baser is Baser instance
-        """
-        super(BaserDoer, self).__init__(**kwa)
-        self.baser = baser
-
-    def enter(self, *, temp=None):
-        """"""
-        if not self.baser.opened:
-            self.baser.reopen()  # reopen(temp=temp)
-
-    def exit(self):
-        """"""
-        self.baser.close(clear=self.baser.temp)

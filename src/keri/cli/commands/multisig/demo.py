@@ -1,7 +1,8 @@
 import argparse
 import json
+from concurrent.futures import ThreadPoolExecutor
 
-from .incept import GroupMultisigIncept
+from .incept import inceptGroup
 
 
 parser = argparse.ArgumentParser(description="Run a demo collection of witnesses")
@@ -10,12 +11,12 @@ parser.add_argument('--file', '-f', help='Filename to use to create the identifi
 
 
 def demo(args):
-    f = open(args.file)
-    opts = json.load(f)
+    """ Create the group identifier of the file with three local members at once """
+    with open(args.file) as f:
+        opts = json.load(f)
 
-    ms1 = GroupMultisigIncept(name="multisig1", group="multigroup1", proto="http", **opts)
-    ms2 = GroupMultisigIncept(name="multisig2", group="multigroup2", proto="http", **opts)
-    ms3 = GroupMultisigIncept(name="multisig3", group="multigroup3", proto="http", **opts)
-
-    doers = [ms1, ms2, ms3]
-    return doers
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(inceptGroup, name=f"multisig{i}", group=f"multigroup{i}",
+                               **opts) for i in (1, 2, 3)]
+        for future in futures:
+            future.result()

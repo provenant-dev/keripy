@@ -7,15 +7,13 @@ Join multisig ipex messages
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import setupHby, parseVersion
+from ...common import setupHby, parseVersion, closing, delivered
 
 from .... import Vrsn_1_0
-from ....app import (HaberyDoer, MailboxDirector, WitnessInquisitor,
-                     Notifier, Multiplexor, Organizer,
-                     Counselor, Poster, multisigExn)
+from ....app import (MailboxDirector, Notifier, Multiplexor, Organizer, Counselor, Poster,
+                     multisigExn)
 from ....app.grouping import loadHandlers
 
 from ....core import Parser, Revery, SerderKERI, Sadder
@@ -32,115 +30,79 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
                     help='KERI protocol version for the interaction event, such as 1.0 or 2.0')
 
 def join(args):
-    """  Wait for and provide interactive confirmation of group multisig inception, rotation or interaction events
+    """  Wait for and provide interactive confirmation of IPEX messages proposed to a group
 
     Parameters:
         args(Namespace): parsed arguements namespace object
 
     """
-    name = args.name
-    base = args.base
-    bran = args.bran
-    auto = args.auto
-    version = args.version
-    joinDoer = JoinDoer(name=name, base=base, bran=bran, auto=auto, version=version)
-
-    doers = [joinDoer]
-    return doers
+    hby = setupHby(name=args.name, base=args.base, bran=args.bran, version=args.version)
+    rgy = Regery(hby=hby, name=args.name, base=args.base)
+    with closing(hby, rgy):
+        Joiner(hby, rgy, auto=args.auto, version=args.version).join()
 
 
-class JoinDoer(doing.DoDoer):
-    """  Doist doer capable of polling for group ipex events and prompting user for action
+class Joiner:
+    """  Prompts user for each proposed IPEX message of a group and takes part in those
+    that the user approves
 
     """
 
-    def __init__(self, name, base, bran, auto=False, version=None):
-        """ Create doer for polling for group ipex events and either approve automatically or prompt user
+    def __init__(self, hby, rgy, auto=False, version=None):
+        """ Start the actors that take part
 
         Parameters:
-            name (str): database environment name
-            base (str): database directory prefix
-            bran (str): passcode to unlock keystore
+            hby (Habery): with the local member
+            rgy (Regery): for credentials
+            auto (bool): True means approve without asking
+            version (Versionage|None): protocol version of messages
 
         """
-        self.hby = setupHby(name=name, base=base, bran=bran, version=version)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.witq = WitnessInquisitor(hby=self.hby)
-        self.org = Organizer(hby=self.hby)
-        self.notifier = Notifier(hby=self.hby)
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.rvy = Revery(db=self.hby.db,  lax=True)
-        self.hby.kvy.registerReplyRoutes(self.rvy.rtr)
-        self.psr = Parser(kvy=self.hby.kvy, tvy=self.rgy.tvy,
-                                  rvy=self.rvy, vry=self.verifier, exc=self.exc,
-                                  version=version)
-
-        mux = Multiplexor(hby=self.hby, notifier=self.notifier)
-        loadHandlers(exc=self.exc, mux=mux)
-        self.counselor = Counselor(hby=self.hby)
-
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
-        self.credentialer = Credentialer(hby=self.hby, rgy=self.rgy, registrar=self.registrar,
-                                                       verifier=self.verifier)
-
-        self.mbx = MailboxDirector(hby=self.hby, exc=self.exc, topics=['/receipt', '/multisig', '/replay',
-                                                                                   '/delegate'])
-        self.postman = Poster(hby=self.hby, version=version)
-
-        doers = [self.hbyDoer, self.witq,  self.mbx, self.counselor, self.registrar, self.credentialer, self.postman]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.joinDo)])
+        self.hby = hby
+        self.rgy = rgy
         self.auto = auto
-        super(JoinDoer, self).__init__(doers=doers)
 
-    def joinDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+        self.org = Organizer(hby=hby)
+        self.notifier = Notifier(hby=hby)
+        self.exc = Exchanger(hby=hby, handlers=[])
+        verifier = Verifier(hby=hby, reger=rgy.reger)
+        rvy = Revery(db=hby.db, lax=True)
+        hby.kvy.registerReplyRoutes(rvy.rtr)
+        self.psr = Parser(kvy=hby.kvy, tvy=rgy.tvy, rvy=rvy, vry=verifier, exc=self.exc,
+                          version=version)
 
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+        mux = Multiplexor(hby=hby, notifier=self.notifier)
+        loadHandlers(exc=self.exc, mux=mux)
+        counselor = Counselor.start(hby=hby).proxy()
+        registrar = Registrar.start(hby=hby, rgy=rgy, counselor=counselor).proxy()
+        Credentialer.start(hby=hby, rgy=rgy, registrar=registrar, verifier=verifier)
+        MailboxDirector.start(hby=hby, exc=self.exc,
+                              topics=['/receipt', '/multisig', '/replay', '/delegate'])
+        self.postman = Poster.start(hby=hby, version=version).proxy()
 
+    def proposals(self):
+        """ Returns list of (keys, exn, pathed) of each IPEX message proposed so far """
+        found = []
+        for keys, notice in self.notifier.noter.notes.getTopItemIter():
+            attrs = notice.attrs
+            if attrs['r'] == '/multisig/exn':
+                exn, pathed = cloneMessage(self.hby, said=attrs["d"])
+                if exn.ked['e']['exn']['r'].startswith("/ipex"):
+                    found.append((keys, exn, pathed))
+        return found
+
+    def join(self):
+        """ Wait for proposals and handle those that there are then """
         print("Waiting for group ipex events...")
 
-        while True:
+        for keys, exn, pathed in self.hby.until(self.proposals):
+            if self.ipex(exn, pathed):
+                self.notifier.noter.notes.rem(keys=keys)
 
-            found = False
-            for keys, notice in self.notifier.noter.notes.getTopItemIter():
-                attrs = notice.attrs
-                route = attrs['r']
-
-                if route == '/multisig/exn':
-                    said = attrs["d"]
-                    exn, pathed = cloneMessage(self.hby, said=said)
-                    embeds = exn.ked['e']
-
-                    if embeds['exn']['r'].startswith("/ipex"):
-                        done = yield from self.ipex(exn, pathed)
-
-                        if done:
-                            self.notifier.noter.notes.rem(keys=keys)
-
-                        else:
-                            delete = input(f"\nDelete event [Y|n]? ")
-                            if delete in ("Y", "y"):
-                                self.notifier.noter.notes.rem(keys=keys)
-                        found = True
-            if found:
-                break
-
-            yield self.tock
-
-        self.remove(self.toRemove)
+            else:
+                delete = input(f"\nDelete event [Y|n]? ")
+                if delete in ("Y", "y"):
+                    self.notifier.noter.notes.rem(keys=keys)
 
     def ipex(self, exn, pathed):
         """  Handle exn messages for ipex
@@ -176,7 +138,7 @@ class JoinDoer(doing.DoDoer):
 
         match route:
             case "/ipex/admit":
-                recp = yield from self.getAdmitRecp(eexn)
+                recp = self.getAdmitRecp(eexn)
             case "/ipex/agree":
                 recp = self.getAgreeRecp(eexn)
             case "/ipex/apply":
@@ -214,32 +176,20 @@ class JoinDoer(doing.DoDoer):
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)
 
-            for smid in smids:  # this goes to other participants only as a signaling mechanism
-                rexn, atc = multisigExn(ghab=hab, exn=msg, version=Vrsn_1_0)
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=smid,
-                                  topic="multisig",
-                                  serder=rexn,
-                                  attachment=atc)
-                while not self.postman.sent(said=rexn.said):
-                    yield self.tock
+            rexn, atc = multisigExn(ghab=hab, exn=msg, version=Vrsn_1_0)
+            # this goes to other participants only as a signaling mechanism
+            delivered(*[self.postman.send(src=hab.mhab.pre, dest=smid, topic="multisig",
+                                          serder=rexn, attachment=atc) for smid in smids])
 
-            while not self.exc.complete(said=eserder.said):
-                self.exc.processEscrow()
-                yield self.tock
+            # MailboxDirector processes the escrows of exc
+            self.hby.until(lambda: self.exc.complete(said=eserder.said))
 
             if self.exc.lead(hab, said=exn.said):
                 print(f"Sending message {eserder.said} to {recp}")
                 atc = serializeMessage(self.hby, eserder.said, framed=True)
                 del atc[:eserder.size]
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recp,
-                                  topic="credential",
-                                  serder=eserder,
-                                  attachment=atc)
-
-                while not self.postman.sent(said=eserder.said):
-                    yield self.tock
+                delivered(self.postman.send(src=hab.mhab.pre, dest=recp, topic="credential",
+                                            serder=eserder, attachment=atc))
 
                 print("... ipex message sent")
                 return True
@@ -261,8 +211,7 @@ class JoinDoer(doing.DoDoer):
             self.psr.parseOne(ims=ims)
 
         said = acdc["d"]
-        while not self.rgy.reger.saved.get(keys=said):
-            yield self.tock
+        self.hby.until(lambda: self.rgy.reger.saved.get(keys=said))
 
         return acdc['i']
 

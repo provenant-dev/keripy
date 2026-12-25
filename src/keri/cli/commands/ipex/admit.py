@@ -5,15 +5,11 @@ keri.app.cli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from ...common import existing, Parsery
 
 from ....kering import Vrsn_1_0
-from ....app import (Notifier, Organizer, GroupHab,
-                     Multiplexor, MailboxDirector,
-                     WitnessInquisitor, StreamPoster,
-                     multisigExn)
+from ....app import (Notifier, GroupHab, Multiplexor, MailboxDirector, WitnessInquisitor,
+                     StreamPoster, multisigExn)
 from ....app.grouping import loadHandlers
 
 from ....core import Parser, Sadder, Kevery
@@ -37,133 +33,102 @@ parser.add_argument("--time", help="timestamp", required=False, default=None)
 
 
 def handler(args):
-    ed = AdmitDoer(name=args.name,
-                   alias=args.alias,
-                   base=args.base,
-                   bran=args.bran,
-                   said=args.said,
-                   message=args.message,
-                   timestamp=args.time)
-    return [ed]
+    """ Command line handler for accepting a credential granted by way of IPEX """
+    admit(name=args.name, alias=args.alias, base=args.base, bran=args.bran, said=args.said,
+          message=args.message, timestamp=args.time)
 
 
-class AdmitDoer(doing.DoDoer):
+def admit(name, alias, base, bran, said, message, timestamp):
+    """ Accept a credential that was granted
 
-    def __init__(self, name, alias, base, bran, said, message, timestamp ):
-        self.said = said
-        self.message = message
-        self.timestamp = timestamp
-        self.hby = existing.setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.org = Organizer(hby=self.hby)
-        self.witq = WitnessInquisitor(hby=self.hby)
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        said (str): qb64 SAID of the grant message
+        message (str): human readable text to send along
+        timestamp (str|None): ISO 8601 datetime of the message. None means now
+    """
+    hby = existing.setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with existing.closing(hby, rgy):
+        hab = hby.habByName(alias)
 
-        self.kvy = Kevery(db=self.hby.db)
-        self.tvy = Tevery(db=self.hby.db, reger=self.rgy.reger)
-        self.vry = Verifier(hby=self.hby, reger=self.rgy.reger)
+        witq = WitnessInquisitor.start(hby=hby).proxy()
 
-        self.psr = Parser(kvy=self.kvy, tvy=self.tvy, vry=self.vry)
+        kvy = Kevery(db=hby.db)
+        tvy = Tevery(db=hby.db, reger=rgy.reger)
+        vry = Verifier(hby=hby, reger=rgy.reger)
+        psr = Parser(kvy=kvy, tvy=tvy, vry=vry)
 
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
+        notifier = Notifier(hby)
+        mux = Multiplexor(hby, notifier=notifier)
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(exc, mux)
+        loadHandlersProtocoling(hby, exc=exc, notifier=notifier)
 
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(self.exc, mux)
-        loadHandlersProtocoling(self.hby, exc=self.exc, notifier=notifier)
-
-        mbx = MailboxDirector(hby=self.hby,
+        MailboxDirector.start(hby=hby,
                               topics=["/receipt", "/multisig", "/replay", "/credential"],
-                              exc=self.exc, kvy=self.kvy, tvy=self.tvy, verifier=self.vry)
+                              exc=exc, kvy=kvy, tvy=tvy, verifier=vry)
 
-        self.toRemove = [mbx, self.witq]
-        super(AdmitDoer, self).__init__(doers=self.toRemove + [doing.doify(self.admitDo)])
-
-    def admitDo(self, tymth, tock=0.0, **kwa):
-        """ Admit credential by accepting into database and sending /ipex/admit exn message
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        grant, pathed = cloneMessage(self.hby, self.said)
+        grant, pathed = cloneMessage(hby, said)
         if grant is None:
-            raise ValueError(f"exn message said={self.said} not found")
+            raise ValueError(f"exn message said={said} not found")
 
         route = grant.ked['r']
         if route != "/ipex/grant":
-            raise ValueError(f"exn said={self.said} is not a grant message, route={route}")
+            raise ValueError(f"exn said={said} is not a grant message, route={route}")
 
         embeds = grant.ked['e']
         acdc = embeds["acdc"]
         issr = acdc['i']
 
         # Lets get the latest KEL and Registry if needed
-        self.witq.query(src=self.hab.pre, pre=issr)
+        witq.query.defer(src=hab.pre, pre=issr)
         if "ri" in acdc:
-            self.witq.telquery(src=self.hab.pre, pre=issr, ri=acdc["ri"], i=acdc["d"])
+            witq.telquery.defer(src=hab.pre, pre=issr, ri=acdc["ri"], i=acdc["d"])
 
         for label in ("anc", "iss", "acdc"):
-            ked = embeds[label]
-            sadder = Sadder(ked=ked)
-            ims = bytearray(sadder.raw) + pathed[label]
-            self.psr.parseOne(ims=ims)
+            sadder = Sadder(ked=embeds[label])
+            psr.parseOne(ims=bytearray(sadder.raw) + pathed[label])
 
-        said = acdc["d"]
-        while not self.rgy.reger.saved.get(keys=said):
-            yield self.tock
+        hby.until(lambda: rgy.reger.saved.get(keys=acdc["d"]))
 
         recp = grant.ked['i']
-        exn, atc = ipexAdmitExn(hab=self.hab, message=self.message, grant=grant, dt=self.timestamp)
+        exn, atc = ipexAdmitExn(hab=hab, message=message, grant=grant, dt=timestamp)
         msg = bytearray(exn.raw)
         msg.extend(atc)
 
-        Parser().parseOne(ims=bytes(msg), exc=self.exc)
+        Parser().parseOne(ims=bytes(msg), exc=exc)
 
-        sender = self.hab
-        if isinstance(self.hab, GroupHab):
-            sender = self.hab.mhab
-            wexn, watc = multisigExn(self.hab, exn=msg, version=Vrsn_1_0)
+        sender = hab
+        sendings = []
+        if isinstance(hab, GroupHab):
+            sender = hab.mhab
+            wexn, watc = multisigExn(hab, exn=msg, version=Vrsn_1_0)
 
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+            smids = hab.db.signingMembers(pre=hab.pre)
+            smids.remove(hab.mhab.pre)
 
             for part in smids:  # this goes to other participants only as a signaling mechanism
-                postman = StreamPoster(hby=self.hby, hab=self.hab.mhab, recp=part, topic="multisig")
-                postman.send(serder=wexn,
-                             attachment=watc, gvrsn=Vrsn_1_0)
-                doer = doing.DoDoer(doers=postman.deliver())
-                self.extend([doer])
+                postman = StreamPoster.start(hby=hby, hab=hab.mhab, recp=part,
+                                             topic="multisig").proxy()
+                postman.send(serder=wexn, attachment=watc, gvrsn=Vrsn_1_0).get()
+                sendings.append(postman.deliver())
 
-            while not self.exc.complete(said=exn.said):
-                yield self.tock
+            hby.until(lambda: exc.complete(said=exn.said))
 
-        if self.exc.lead(self.hab, said=exn.said):
+        if exc.lead(hab, said=exn.said):
             print(f"Sending admit message to {recp}")
-            postman = StreamPoster(hby=self.hby, hab=sender, recp=recp, topic="credential")
+            postman = StreamPoster.start(hby=hby, hab=sender, recp=recp, topic="credential").proxy()
 
-            atc = serializeMessage(self.hby, exn.said, framed=True)
+            atc = serializeMessage(hby, exn.said, framed=True)
             del atc[:exn.size]
-            postman.send(serder=exn,
-                         attachment=atc, gvrsn=exn.gvrsn or exn.pvrsn)
+            postman.send(serder=exn, attachment=atc, gvrsn=exn.gvrsn or exn.pvrsn).get()
+            postman.deliver().get()
 
-            doer = doing.DoDoer(doers=postman.deliver())
-            self.extend([doer])
+            print("... admit message sent")
 
-            while not doer.done:
-                yield self.tock
-
-            print(f"... admit message sent")
-            self.remove([doer])
-
-        self.remove(self.toRemove)
+        for sending in sendings:
+            sending.get()

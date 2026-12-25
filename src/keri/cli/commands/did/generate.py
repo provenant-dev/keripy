@@ -8,8 +8,7 @@ import random
 import urllib
 
 import sys
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ....kering import ConfigurationError, Roles, Schemes
 from ...common import existingHby, aliasInput
@@ -32,16 +31,13 @@ def handler(args):
         args(Namespace): parse args namespace object
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(generate, **kwa)]
+    generate(args)
 
 
-def generate(tymth, tock=0.0, **opts):
+def generate(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

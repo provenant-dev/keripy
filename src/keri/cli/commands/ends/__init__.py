@@ -5,6 +5,5 @@ keri.app.cli.commands.ends Package
 
 """
 
-from .add import RoleDoer
-from .export import ExportDoer
-from .list import RoleDoer
+from .add import addRole
+from .export import exportEnds

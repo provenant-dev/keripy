@@ -12,11 +12,9 @@ Data formats:
 import argparse
 from typing import List
 
-from hio.base import doing
+from ...common import Parsery, parseDataItems, delivered, existingHab
 
-from ...common import Parsery, setupHby, parseDataItems
-
-from ....app import HaberyDoer, Poster, Organizer, GroupHab
+from ....app import Poster, Organizer, GroupHab
 from ....core import exchange
 
 
@@ -48,28 +46,20 @@ parser.add_argument(
 
 
 def send(args):
-    name = args.name
-    base = args.base
-    bran = args.bran
-
-    doer = SendDoer(
-        name=name,
-        base=base,
-        bran=bran,
-        sender=args.sender,
-        recipient=args.recipient,
-        route=args.route,
-        topic=args.topic,
-        data_items=args.data,
-    )
-    return [doer]
+    """ Command line handler for sending an exn message """
+    sendExn(name=args.name, base=args.base, bran=args.bran, sender=args.sender,
+            recipient=args.recipient, route=args.route, topic=args.topic,
+            data_items=args.data)
 
 
 def resolveRecipient(org: Organizer, hby, recipient: str) -> str:
-    """
-    recipient may be:
-      - AID (already in kevers)
-      - contact alias in organizer
+    """Resolve a recipient that may be a contact alias or an AID.
+
+    If the recipient is a known AID in hby.kevers, it is returned directly.
+    Otherwise, an exact contact alias lookup is performed.
+
+    Raises:
+        ValueError: if no contact or multiple contacts match
     """
     if recipient in hby.kevers:
         return recipient
@@ -82,67 +72,44 @@ def resolveRecipient(org: Organizer, hby, recipient: str) -> str:
     return matches[0]["id"]
 
 
-class SendDoer(doing.DoDoer):
+def sendExn(name: str, base: str, bran: str, sender: str, recipient: str, route: str,
+            topic: str | None, data_items: List[str]):
+    """ Send a signed exn message with the given route and data
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        sender (str): alias of the local identifier that sends
+        recipient (str): contact alias or qb64 identifier prefix of the recipient
+        route (str): of the message
+        topic (str|None): of the mailbox. None means the first segment of route
+        data_items (list[str]): payload as key=value, JSON object or @file.json
     """
-    Generic sender for EXN messages (exchange + endorse)
-    """
+    topic = topic if topic else route.strip("/").split("/")[0]
 
-    def __init__(
-        self,
-        name: str,
-        base: str,
-        bran: str,
-        sender: str,
-        recipient: str,
-        route: str,
-        topic: str | None,
-        data_items: List[str],
-    ):
-        self.sender = sender
-        self.recipient = recipient
-        self.route = route
-        self.topic = topic if topic else route.strip("/").split("/")[0]
-        self.data_items = data_items
+    with existingHab(name=name, alias=sender, base=base, bran=bran) as (hby, hab):
+        postman = Poster.start(hby=hby).proxy()
 
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=self.hby)
-        self.org = Organizer(hby=self.hby)
-        self.postman = Poster(hby=self.hby)
-
-        doers = [self.hbyDoer, self.postman, doing.doify(self.sendDo)]
-        super(SendDoer, self).__init__(doers=doers)
-
-    def sendDo(self, tymth, tock=0.0, **opts):
-        self.wind(tymth)
-        self.tock = tock
-        _ = yield self.tock
-
-        hab = self.hby.habByName(name=self.sender)
         if hab is None:
-            raise ValueError(f"invalid sender alias {self.sender}")
+            raise ValueError(f"invalid sender alias {sender}")
 
-        dest = resolveRecipient(self.org, self.hby, self.recipient)
-        data = parseDataItems(self.data_items)
+        dest = resolveRecipient(Organizer(hby=hby), hby, recipient)
 
+        payload = dict(parseDataItems(data_items))
         senderHab = hab.mhab if isinstance(hab, GroupHab) else hab
 
-        payload = dict(data)
-        exn = exchange(route=self.route, attributes=payload, sender=senderHab.pre)
+        exn = exchange(route=route, attributes=payload, sender=senderHab.pre)
         ims = hab.endorse(serder=exn, last=False, framed=True)
         del ims[: exn.size]
-        self.postman.send(
+
+        delivered(postman.send(
             src=senderHab.pre,
             dest=dest,
-            topic=self.topic,
+            topic=topic,
             serder=exn,
             attachment=ims,
-        )
+        ))
 
-        while not self.postman.cues:
-            yield self.tock
-
-        print(f"Sent EXN message")
+        print("Sent EXN message")
         print(exn.pretty())
-
-        self.remove([self.hbyDoer, self.postman])
-        return

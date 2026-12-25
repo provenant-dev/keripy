@@ -4,7 +4,7 @@ keri.vc.handling module
 """
 import os
 from collections import namedtuple
-from hio.help import ogler
+from ..help import ogler
 
 from ..peer import cloneMessage, specialExchange
 from ..core import exchange

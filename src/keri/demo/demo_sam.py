@@ -28,13 +28,15 @@ def runDemo(name="sam", remote=5621, local=5620, expire=0.0):
                                                 temp=True)]
 
 
-    doers = demoing.setupDemoController(secrecies=secrecies,
-                                        name=name,
-                                        remotePort=remote,
-                                        localPort=local)
+    hby = demoing.setupDemoController(secrecies=secrecies,
+                                      name=name,
+                                      remotePort=remote,
+                                      localPort=local)
 
-    directing.runController(doers=doers, expire=expire)
-
+    try:
+        directing.runController(hby, expire=expire)
+    finally:
+        hby.close(clear=True)
 
 
 def parseArgs(version=__version__):

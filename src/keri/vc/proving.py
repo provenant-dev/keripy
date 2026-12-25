@@ -5,7 +5,7 @@ keri.vc.proving module
 
 from typing import Optional, Union
 
-from hio.help import ogler
+from ..help import ogler
 
 from ..kering import versify, Protocols, Kinds, Version
 from ..core import Salter, Saider, SerderACDC, Saids

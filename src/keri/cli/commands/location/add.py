@@ -7,17 +7,14 @@ keri.kli.commands module
 import argparse
 from urllib.parse import urlparse
 
+from ....help import ogler
 
-from hio.base import doing
-from hio.help import ogler
-
-from ...common import Parsery, setupHby, parseVersion
+from ...common import Parsery, setupHby, parseVersion, closing, flush
 
 from .... import ConfigurationError, Kinds, Version, Vrsn_1_0
 
-from ....app import (GroupHab, Multiplexor, indirecting,
-                     forwarding, WitnessPublisher, Notifier,
-                     multisigRpyExn)
+from ....app import (GroupHab, Multiplexor, WitnessPublisher, Notifier, multisigRpyExn,
+                     MailboxDirector, Poster)
 from ....app.grouping import loadHandlers
 
 from ....core import Parser
@@ -40,95 +37,65 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def add_loc(args):
-    """ Command line tool for adding location scheme records
+    """ Command line tool for adding location scheme records """
+    addLocation(name=args.name, base=args.base, alias=args.alias, bran=args.bran, url=args.url,
+                eid=args.eid, timestamp=args.time, version=args.version)
 
+
+def addLocation(name, base, alias, bran, url, eid, timestamp=None, version=None):
+    """ Create a signed location scheme reply, wait until it is accepted and send it to
+    the witnesses
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the local identifier
+        bran (str): passcode of the keystore
+        url (str): location
+        eid (str|None): qb64 identifier prefix of the endpoint provider. None means that
+            of alias
+        timestamp (str|None): not used
+        version (Versionage|None): protocol version of messages
     """
-    ld = LocationDoer(name=args.name,
-                      base=args.base,
-                      alias=args.alias,
-                      bran=args.bran,
-                      url=args.url,
-                      eid=args.eid,
-                      timestamp=args.time,
-                      version=args.version)
-    return [ld]
+    replyKwargs = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
 
-
-class LocationDoer(doing.DoDoer):
-
-    def __init__(self, name, base, alias, bran, url, eid, timestamp=None, version=None):
-        self.url = url
-        self.eid = eid
-        self.timestamp = timestamp
-        self.version = version
-        self.replyKwargs = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
-
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.hab = self.hby.habByName(alias)
-        self.witpub = WitnessPublisher(hby=self.hby)
-        self.postman = forwarding.Poster(hby=self.hby, version=version, kind=Kinds.json)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(exc, mux)
-
-        mbx = indirecting.MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"], exc=exc,
-                                          **self.replyKwargs)
-
-        if self.hab is None:
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        hab = hby.habByName(alias)
+        if hab is None:
             raise ConfigurationError(f"unknown alias={alias}")
 
-        self.toRemove = [self.witpub, self.postman, mbx]
+        witpub = WitnessPublisher.start(hby=hby).proxy()
+        postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
+        mux = Multiplexor(hby, notifier=Notifier(hby))
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(exc, mux)
+        MailboxDirector.start(hby=hby, topics=["/receipt", "/multisig", "/replay"], exc=exc,
+                              **replyKwargs)
 
-        super(LocationDoer, self).__init__(doers=self.toRemove + [doing.doify(self.roleDo)])
+        up = urlparse(url)
+        eid = eid if eid is not None else hab.pre
+        msg = hab.makeLocScheme(url=url, eid=eid, scheme=up.scheme, **replyKwargs)
 
-    def roleDo(self, tymth, tock=0.0, **kwa):
-        """ Export any end reply messages previous saved for the provided AID
+        parser = Parser(version=version if version is not None else Version)
+        parser.parse(ims=bytes(msg), kvy=hab.kvy, rvy=hab.rvy)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        up = urlparse(self.url)
-        eid = self.eid if self.eid is not None else self.hab.pre
-
-        msg = self.hab.makeLocScheme(url=self.url, eid=eid, scheme=up.scheme, **self.replyKwargs)
-        parser_version = self.version if self.version is not None else Version
-        parser = Parser(version=parser_version)
-        parser.parse(ims=bytes(msg), kvy=self.hab.kvy, rvy=self.hab.rvy)
-
-        if isinstance(self.hab, GroupHab):
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+        sendings = []
+        if isinstance(hab, GroupHab):
+            smids = hab.db.signingMembers(pre=hab.pre)
+            smids.remove(hab.mhab.pre)
 
             for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigRpyExn(ghab=self.hab, rpy=msg,
+                exn, atc = multisigRpyExn(ghab=hab, rpy=msg,
                                           version=Vrsn_1_0, kind=Kinds.json)
-                self.postman.send(src=self.hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+                sendings.append(postman.send(src=hab.mhab.pre,
+                                             dest=recp,
+                                             topic="multisig",
+                                             serder=exn,
+                                             attachment=atc))
 
-        while not self.hab.loadLocScheme(scheme=up.scheme, eid=eid, gvrsn=self.version):
-            yield self.tock
+        hby.until(lambda: hab.loadLocScheme(scheme=up.scheme, eid=eid, gvrsn=version))
 
-        self.witpub.msgs.append(dict(pre=self.hab.pre, msg=bytes(msg)))
+        witpub.publish(pre=hab.pre, msg=bytes(msg)).get()
+        flush(*sendings)
 
-        while not self.witpub.cues:
-            yield self.tock
-
-        print(f"Location {self.url} added for aid {eid} with scheme {up.scheme}")
-
-        self.remove(self.toRemove)
-        return
+        print(f"Location {url} added for aid {eid} with scheme {up.scheme}")

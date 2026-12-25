@@ -29,8 +29,7 @@ from collections import namedtuple, deque
 from dataclasses import dataclass, asdict, field
 
 import pysodium
-from hio.base import doing
-
+from ..acting import owned
 from ..kering import ClosedError, AuthError, DecryptError
 from ..core import (Prefixer, Number, Diger, Tholder,
                     Cipher, Signer, Salter,
@@ -306,72 +305,6 @@ class Keeper(LMDBer):
                                  subkey='pubs.',
                                  klas=PubSet,)  # public key set at pre.ridx
         return self.opened
-
-
-class KeeperDoer(doing.Doer):
-    """
-    Basic Keeper Doer ( LMDB Database )
-
-    Inherited Attributes:
-        .done is Boolean completion state:
-            True means completed
-            Otherwise incomplete. Incompletion maybe due to close or abort.
-
-    Attributes:
-        .keeper is Keeper or LMDBer subclass
-
-    Inherited Properties:
-        .tyme is float relative cycle time of associated Tymist .tyme obtained
-            via injected .tymth function wrapper closure.
-
-        .tymth is function wrapper closure returned by Tymist .tymeth() method.
-            When .tymth is called it returns associated Tymist .tyme.
-            .tymth provides injected dependency on Tymist tyme base.
-
-        .tock is float, desired time in seconds between runs or until next run,
-            non negative, zero means run asap
-
-    Properties:
-
-    Methods:
-        .wind  injects ._tymth dependency from associated Tymist to get its .tyme
-
-        .__call__ makes instance callable
-            Appears as generator function that returns generator
-
-        .do is generator method that returns generator
-        .enter is enter context action method
-        .recur is recur context action method or generator method
-        .exit is exit context method
-        .close is close context method
-        .abort is abort context method
-
-    Hidden:
-        ._tymth is injected function wrapper closure returned by .tymen() of
-            associated Tymist instance that returns Tymist .tyme. when called.
-
-        ._tock is hidden attribute for .tock property
-    """
-
-    def __init__(self, keeper, **kwa):
-        """
-
-        Parameters:
-            keeper is Keeper instance
-        """
-        super(KeeperDoer, self).__init__(**kwa)
-        self.keeper = keeper
-
-
-    def enter(self, *, temp=None):
-        """"""
-        if not self.keeper.opened:
-            self.keeper.reopen()  # reopen(temp=temp)
-
-
-    def exit(self):
-        """"""
-        self.keeper.close(clear=self.keeper.temp)
 
 
 class Creator:
@@ -707,7 +640,14 @@ class Manager:
         if self.ks.opened:  # allows keeper db to opened asynchronously
             self.setup(**self._inits)  # first call to .setup with initialize database
 
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.ks, "scribe", None)
 
+
+
+    @owned
     def setup(self, aeid=None, pidx=None, algo=None, salt=None, tier=None):
         """
         Setups manager root or global attributes and properties
@@ -783,6 +723,7 @@ class Manager:
 
         self.inited = True
 
+    @owned
     def updateAeid(self, aeid, seed):
         """
         Given seed belongs to aeid and encrypter, update aeid and re-encrypt all
@@ -948,6 +889,7 @@ class Manager:
         self.ks.gbls.pin('tier', tier)
 
 
+    @owned
     def incept(self, icodes=None, icount=1, icode=MtrDex.Ed25519_Seed,
                      ncodes=None, ncount=1, ncode=MtrDex.Ed25519_Seed,
                      dcode=MtrDex.Blake3_256,
@@ -1084,6 +1026,7 @@ class Manager:
         return (verfers, digers)
 
 
+    @owned
     def move(self, old, new):
         """
         Assigns new pre to old default .pres at old
@@ -1144,6 +1087,7 @@ class Manager:
             raise ValueError("Failed assiging new pre={}.".format(new))
 
 
+    @owned
     def rotate(self, pre, ncodes=None, ncount=1,
                      ncode=MtrDex.Ed25519_Seed,
                      dcode=MtrDex.Blake3_256,
@@ -1484,6 +1428,7 @@ class Manager:
         return plain
 
 
+    @owned
     def ingest(self, secrecies, iridx=0, ncount=1, ncode=MtrDex.Ed25519_Seed,
                      dcode=MtrDex.Blake3_256,
                      algo=Algos.salty, salt=None, stem=None, tier=None,
@@ -1662,6 +1607,7 @@ class Manager:
         return (ipre, verferies) #
 
 
+    @owned
     def replay(self, pre, dcode=MtrDex.Blake3_256, advance=True, erase=True):
         """
         Returns duple (verfers, digers) associated with public key set from
@@ -1743,67 +1689,3 @@ class Manager:
 
         return (verfers, digers)
 
-
-class ManagerDoer(doing.Doer):
-    """
-    Basic Manager Doer to initialize keystore database .ks
-
-    Inherited Attributes:
-        .done is Boolean completion state:
-            True means completed
-            Otherwise incomplete. Incompletion maybe due to close or abort.
-
-    Attributes:
-        .manager is Manager subclass
-
-    Inherited Properties:
-        .tyme is float relative cycle time of associated Tymist .tyme obtained
-            via injected .tymth function wrapper closure.
-
-        .tymth is function wrapper closure returned by Tymist .tymeth() method.
-            When .tymth is called it returns associated Tymist .tyme.
-            .tymth provides injected dependency on Tymist tyme base.
-
-        .tock is float, desired time in seconds between runs or until next run,
-            non negative, zero means run asap
-
-    Properties:
-
-    Methods:
-        .wind  injects ._tymth dependency from associated Tymist to get its .tyme
-
-        .__call__ makes instance callable
-            Appears as generator function that returns generator
-
-        .do is generator method that returns generator
-        .enter is enter context action method
-        .recur is recur context action method or generator method
-        .exit is exit context method
-        .close is close context method
-        .abort is abort context method
-
-    Hidden:
-        ._tymth is injected function wrapper closure returned by .tymen() of
-            associated Tymist instance that returns Tymist .tyme. when called.
-
-        ._tock is hidden attribute for .tock property
-    """
-
-    def __init__(self, manager, **kwa):
-        """
-        Parameters:
-            manager (Manager): instance
-        """
-        super(ManagerDoer, self).__init__(**kwa)
-        self.manager = manager
-
-
-    def enter(self, *, temp=None):
-        """"""
-        if not self.manager.inited:
-            self.manager.setup(**self.manager._inits)
-
-
-    def exit(self):
-        """"""
-        pass

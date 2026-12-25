@@ -8,8 +8,7 @@ import argparse
 import json
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby, Parsery
 from ....kering import ValidationError, ConfigurationError
@@ -23,16 +22,13 @@ parser = argparse.ArgumentParser(description='List existing contacts',
 parser.set_defaults(handler=lambda args: handler(args))
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(list, **kwa)]
+    list(args)
 
 
-def list(tymth, tock=0.0, **opts):
+def list(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

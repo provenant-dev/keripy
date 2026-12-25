@@ -7,7 +7,6 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from hio.base import doing
 
 from keri.kering import ValidationError, Version, Vrsn_1_0, Vrsn_2_0, Kinds
 from keri.app import (Notifier, Counselor, Multiplexor,
@@ -32,9 +31,15 @@ TEST_VERSION = Vrsn_1_0
 def test_counselor_explicit_version_propagates_to_default_anchorer_and_delegator_queries(monkeypatch):
     captures = {}
 
-    class FakeAnchorer(doing.Doer):
+    class Fake:
+        """Takes the place of an actor class, with the calls made at once"""
+        @classmethod
+        def start(cls, *args, **kwa):
+            fake = cls(*args, **kwa)
+            return SimpleNamespace(is_alive=lambda: True, proxy=lambda: fake)
+
+    class FakeAnchorer(Fake):
         def __init__(self, hby, proxy=None, auths=None, version=None, kind=None, **kwa):
-            super().__init__(**kwa)
             captures["anchorer_version"] = version
             captures["anchorer_kind"] = kind
 
@@ -44,22 +49,18 @@ def test_counselor_explicit_version_propagates_to_default_anchorer_and_delegator
         def complete(self, prefixer, number, diger=None):
             return False
 
-    class FakeWitnessInquisitor(doing.Doer):
+    class FakeWitnessInquisitor(Fake):
         def __init__(self, hby, *args, **kwa):
-            super().__init__(**kwa)
-            self.hby = hby
+            def query(*args, **kwargs):
+                captures["query_args"] = args
+                captures["query_kwargs"] = kwargs
 
-        def query(self, *args, **kwargs):
-            captures["query_args"] = args
-            captures["query_kwargs"] = kwargs
+            query.defer = query
+            self.query = query
 
-    class FakeReceiptor(doing.Doer):
+    class FakeReceiptor(Fake):
         def __init__(self, hby, *args, **kwa):
-            super().__init__(**kwa)
             self.hby = hby
-            self.msgs = []
-            self.gets = []
-            self.cues = []
 
     class FakeTopItemStore:
         def __init__(self, items=None):
@@ -121,6 +122,7 @@ def test_counselor_explicit_version_propagates_to_default_anchorer_and_delegator
 
     counselor = Counselor(hby=fake_hby, version=Vrsn_1_0, kind=Kinds.json)
     counselor.processPartialSignedEscrow()
+    assert counselor.swain  # started at first use
 
     assert captures["anchorer_version"] == Vrsn_1_0
     assert captures["anchorer_kind"] == Kinds.json
@@ -170,7 +172,7 @@ def test_counselor():
         diger = Diger(qb64=prefixer.qb64)
 
         # Send to Counselor to post process through escrows
-        counselor.start(prefixer=prefixer, number=number, diger=diger,
+        counselor.counsel(prefixer=prefixer, number=number, diger=diger,
                         ghab=ghab)
         (number, diger) = hby1.db.gpse.getLast(keys=(ghab.pre,))  # Escrowed the event for sigs
         assert number.sn == 0
@@ -210,7 +212,7 @@ def test_counselor():
                           verfers=merfers, digers=migers, framed=True, gvrsn=TEST_VERSION, version=Vrsn_1_0, kind=Kinds.json)
         rserder = SerderKERI(raw=rot)
 
-        counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor.counsel(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby1.db.gpse.get(keys=(ghab.pre,))
@@ -264,7 +266,7 @@ def test_counselor():
                           verfers=merfers, digers=migers, framed=True, gvrsn=TEST_VERSION, version=Vrsn_1_0, kind=Kinds.json)
         rserder = SerderKERI(raw=rot)
 
-        counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor.counsel(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby1.db.gpse.get(keys=(ghab.pre,))
@@ -319,7 +321,7 @@ def test_counselor():
                           verfers=merfers, digers=migers, framed=True, gvrsn=TEST_VERSION, version=Vrsn_1_0, kind=Kinds.json)
         rserder = SerderKERI(raw=rot)
 
-        counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor.counsel(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby1.db.gpse.get(keys=(ghab.pre,))
@@ -409,7 +411,7 @@ def test_the_seven():
         diger = Diger(qb64=prefixer.qb64)
 
         # Send to Counselor to post process through escrows
-        counselor.start(prefixer=prefixer, number=number, diger=diger, ghab=ghab)
+        counselor.counsel(prefixer=prefixer, number=number, diger=diger, ghab=ghab)
         raw = (b'{"v":"KERI10JSON0003af_","t":"icp","d":"EL-f5D0esAFbZTzK9W3wtTgDmncye9IOnF0Z'
                b'8gRdICIU","i":"EL-f5D0esAFbZTzK9W3wtTgDmncye9IOnF0Z8gRdICIU","s":"0","kt":["'
                b'1/3","1/3","1/3","1/3","1/3","1/3","1/3"],"k":["DEXdkHRR2Nspj5czsFvKOa-ZnGzM'
@@ -503,7 +505,7 @@ def test_the_seven():
                           digers=migers, framed=True, version=Vrsn_1_0, kind=Kinds.json, gvrsn=TEST_VERSION)
         rserder = SerderKERI(raw=rot)
 
-        counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor.counsel(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby1.db.gpse.get(keys=(ghab.pre,))
@@ -566,7 +568,7 @@ def test_the_seven():
                           digers=migers, framed=True, version=Vrsn_1_0, kind=Kinds.json, gvrsn=TEST_VERSION)
         rserder = SerderKERI(raw=rot)
 
-        counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor.counsel(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby1.db.gpse.get(keys=(ghab.pre,))
@@ -647,7 +649,7 @@ def test_the_seven():
                            digers=migers, framed=True, version=Vrsn_1_0, kind=Kinds.json, gvrsn=TEST_VERSION)
         rserder = SerderKERI(raw=rot)
 
-        counselor4.start(ghab=ghab4, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
+        counselor4.counsel(ghab=ghab4, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
 
         # partially signed group rotation
         val = hby4.db.gpse.get(keys=(ghab4.pre,))

@@ -7,19 +7,17 @@ keri.kli.commands.multisig module
 import argparse
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import (Parsery, config, addRotationArgs,
-                       setupHby, printIdentifier, parseVersion)
+from ...common import (Parsery, config, addRotationArgs, setupHby, printIdentifier,
+                       parseVersion, closing, delivered, flush, propose)
 
 from ....kering import ConfigurationError, Kinds, Vrsn_1_0
-from ....app import (Notifier, Multiplexor, Counselor,
-                     MailboxDirector, HaberyDoer, Poster,
+from ....app import (Notifier, Multiplexor, Counselor, MailboxDirector, Poster,
                      multisigRotateExn)
 from ....app.grouping import loadHandlers
 
-from ....core import Prefixer, Number, Diger, SerderKERI, Parser
+from ....core import Prefixer, Number, Diger, SerderKERI
 from ....db import dgKey
 from ....peer import Exchanger
 
@@ -57,200 +55,154 @@ def rotateGroupIdentifier(args):
 
     data = config.parseData(args.data) if args.data is not None else None
     hby = setupHby(name=args.name, base=args.base, bran=args.bran, version=args.version)
-    rotDoer = GroupMultisigRotate(hby=hby, alias=args.alias, smids=args.smids, rmids=args.rmids,
-                                  wits=args.witnesses, cuts=args.cuts, adds=args.witness_add,
-                                  isith=args.isith, nsith=args.nsith, toad=args.toad, data=data,
-                                  version=args.version)
-
-    doers = [rotDoer]
-    return doers
+    with closing(hby):
+        rotateGroup(hby=hby, alias=args.alias, smids=args.smids, rmids=args.rmids,
+                    wits=args.witnesses, cuts=args.cuts, adds=args.witness_add,
+                    isith=args.isith, nsith=args.nsith, toad=args.toad, data=data,
+                    version=args.version)
 
 
-class GroupMultisigRotate(doing.DoDoer):
+def rotateGroup(hby, alias, smids=None, rmids=None, isith=None, nsith=None, toad=None, wits=None,
+                cuts=None, adds=None, data: list = None, version=None):
+    """ Create a rotation event of a group identifier and wait for the other members
+
+    Parameters:
+        hby (Habery): with the group identifier
+        alias (str): of the group identifier
+        smids (list|None): signing members, each qb64 identifier prefix with optional
+            :sn of the event that has the key to use. None means the current ones
+        rmids (list|None): rotation members, given as in smids. None means smids
+        isith (str|None): signing threshold
+        nsith (str|None): next signing threshold
+        toad (int|None): threshold of witness receipts
+        wits (list|None): qb64 identifier prefixes of all witnesses after the rotation.
+            Can not be combined with cuts and adds
+        cuts (list|None): qb64 identifier prefixes of witnesses to remove
+        adds (list|None): qb64 identifier prefixes of witnesses to add
+        data (list|None): of dicts to anchor
+        version (Versionage|None): protocol version of messages
     """
-    Command line DoDoer to launch the needed coroutines to run launch Multisig rotation.
-       This DoDoer will remove the multisig coroutine and exit when it recieves a message
-       that the multisig coroutine has successfully completed a cooperative rotation.
+    cuts = cuts if cuts is not None else []
+    adds = adds if adds is not None else []
+    kwa = dict(version=version, gvrsn=version) if version is not None else {}
 
-    """
+    mux = Multiplexor(hby, notifier=Notifier(hby))
+    exc = Exchanger(hby=hby, handlers=[])
+    loadHandlers(exc, mux)
+    counselor = Counselor.start(hby=hby, version=version, kind=Kinds.json).proxy()
+    postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
 
-    def __init__(self, hby, alias, smids=None, rmids=None, isith=None, nsith=None,
-                 toad=None, wits=None, cuts=None, adds=None, data: list = None,
-                 version=None):
+    ghab = hby.habByName(name=alias)
+    if ghab is None:
+        raise ConfigurationError(f"Alias {alias} is invalid")
 
-        self.alias = alias
-        self.isith = isith
-        self.nsith = nsith
-        self.toad = toad
-        self.smids = smids
-        self.rmids = rmids
-        self.data = data
-        self.hby = hby
-        self.version = version
+    signers = smids if smids is not None else ghab.smids
+    rotators = rmids if rmids is not None else signers
 
-        self.wits = wits if wits is not None else []
-        self.cuts = cuts if cuts is not None else []
-        self.adds = adds if adds is not None else []
+    if wits:
+        if adds or cuts:
+            raise ConfigurationError("you can only specify witnesses or cuts and add")
+        ewits = ghab.kever.wits
 
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        self.mux = mux
-        exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(exc, mux)
+        # wits= [a,b,c]  wits=[b, z]
+        cuts = set(ewits) - set(wits)
+        adds = set(wits) - set(ewits)
 
-        kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
-        mbd = MailboxDirector(hby=self.hby, topics=['/receipt', '/multisig', '/replay'], exc=exc,
-                              **kwa)
-        self.counselor = Counselor(hby=self.hby, version=version, kind=Kinds.json)
-        self.postman = Poster(hby=self.hby, version=version, kind=Kinds.json)
+    smids = []
+    merfers = []
+    for smid in signers:
+        match smid.split(':'):
+            case [mid]:  # Only prefix provided, assume latest event
+                if mid not in hby.kevers:
+                    raise ConfigurationError(f"unknown signing member {mid}")
 
-        doers = [mbd, self.hbyDoer, self.counselor, self.postman]
-        self.toRemove = list(doers)
+                mkever = hby.kevers[mid]  # get key state for given member
+                merfers.append(mkever.verfers[0])
+                smids.append(mid)
 
-        doers.extend([doing.doify(self.rotateDo)])
+            case [mid, sn]:
+                if mid not in hby.kevers:
+                    raise ConfigurationError(f"unknown signing member {mid}")
 
-        super(GroupMultisigRotate, self).__init__(doers=doers)
+                dig = hby.db.kels.getLast(keys=mid, on=int(sn))
+                if dig is None:
+                    raise ConfigurationError(f"non-existant event {sn} for signing member {mid}")
+                dig = dig.encode("utf-8")  # convert it from str to bytes because we're calling bytes(dig)
+                if (serder := hby.db.evts.get(keys=(mid, bytes(dig)))) is None or not serder.estive:
+                    raise ConfigurationError(f"invalid event {sn} for signing member {mid}")
 
-    def rotateDo(self, tymth, tock=0.0, **opts):
-        """ Create or participate in an rotation event for a distributed multisig identifier
+                merfers.append(serder.verfers[0])
+                smids.append(mid)
 
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+            case _:
+                raise ConfigurationError(f"invalid smid representation {smid}")
 
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+    migers = []
+    rmids = []
+    for rmid in rotators:
+        match rmid.split(':'):
+            case [mid]:  # Only prefix provided, assume latest event
+                if mid not in hby.kevers:
+                    raise ConfigurationError(f"unknown rotation member {mid}")
 
-        ghab = self.hby.habByName(name=self.alias)
-        if ghab is None:
-            raise ConfigurationError(f"Alias {self.alias} is invalid")
+                mkever = hby.kevers[mid]  # get key state for given member
+                migers.append(mkever.ndigers[0])
+                rmids.append(mid)
 
-        if self.smids is None:
-            self.smids = ghab.smids
+            case [mid, sn]:
+                if mid not in hby.kevers:
+                    raise ConfigurationError(f"unknown rotation member {mid}")
 
-        if self.rmids is None:
-            self.rmids = self.smids
+                dig = hby.db.kels.getLast(keys=mid, on=int(sn))
+                if dig is None:
+                    raise ConfigurationError(f"non-existant event {sn} for rotation member {mid}")
+                dig = dig.encode("utf-8")
+                if (serder := hby.db.evts.get(keys=dgKey(mid, bytes(dig)))) is None or not serder.estive:
+                    raise ConfigurationError(f"invalid event {sn} for rotation member {mid}")
 
-        if self.wits:
-            if self.adds or self.cuts:
-                raise ConfigurationError("you can only specify witnesses or cuts and add")
-            ewits = ghab.kever.wits
+                migers.append(serder.ndigers[0])
+                rmids.append(mid)
 
-            # wits= [a,b,c]  wits=[b, z]
-            self.cuts = set(ewits) - set(self.wits)
-            self.adds = set(self.wits) - set(ewits)
+            case _:
+                raise ConfigurationError(f"invalid rmid representation {rmid}")
 
-        smids = []
-        merfers = []
-        for smid in self.smids:
-            match smid.split(':'):
-                case [mid]:  # Only prefix provided, assume latest event
-                    if mid not in self.hby.kevers:
-                        raise ConfigurationError(f"unknown signing member {mid}")
+    if ghab.mhab.pre not in smids:
+        raise ConfigurationError(f"{ghab.mhab.pre} not in signing members {smids} for this event")
 
-                    mkever = self.hby.kevers[mid]  # get key state for given member
-                    merfers.append(mkever.verfers[0])
-                    smids.append(mid)
+    prefixer = Prefixer(qb64=ghab.pre)
+    number = Number(sn=ghab.kever.sn+1)
+    rot = ghab.rotate(isith=isith, nsith=nsith,
+                      toad=toad, cuts=list(cuts), adds=list(adds), data=data,
+                      verfers=merfers, digers=migers, framed=True, **kwa)
 
-                case [mid, sn]:
-                    if mid not in self.hby.kevers:
-                        raise ConfigurationError(f"unknown signing member {mid}")
+    rserder = SerderKERI(raw=rot)
+    # Create a notification EXN message to send to the other agents
+    exn, ims = multisigRotateExn(ghab=ghab,
+                                 smids=smids,
+                                 rmids=rmids,
+                                 rot=bytearray(rot),
+                                 version=Vrsn_1_0,
+                                 kind=Kinds.json)
+    propose(mux, exn, ims)
+    # only now, so that proposals of the others for the same event count as approved
+    MailboxDirector.start(hby=hby, topics=['/receipt', '/multisig', '/replay'], exc=exc,
+                          **(dict(kwa, kind=Kinds.json) if kwa else {}))
 
-                    dig = self.hby.db.kels.getLast(keys=mid, on=int(sn))
-                    if dig is None:
-                        raise ConfigurationError(f"non-existant event {sn} for signing member {mid}")
-                    dig = dig.encode("utf-8")  # convert it from str to bytes because we're calling bytes(dig)
-                    if (serder := self.hby.db.evts.get(keys=(mid, bytes(dig)))) is None or not serder.estive:
-                        raise ConfigurationError(f"invalid event {sn} for signing member {mid}")
+    others = list(oset(smids + (rmids or [])))
 
-                    merfers.append(serder.verfers[0])
-                    smids.append(mid)
+    others.remove(ghab.mhab.pre)
 
-                case _:
-                    raise ConfigurationError(f"invalid smid representation {smid}")
+    # Send event AND notification message to others
+    sendings = [postman.send(src=ghab.mhab.pre, dest=recpt, topic="multisig", serder=exn,
+                             attachment=bytearray(ims)) for recpt in others]
 
-        migers = []
-        rmids = []
-        for rmid in self.rmids:
-            match rmid.split(':'):
-                case [mid]:  # Only prefix provided, assume latest event
-                    if mid not in self.hby.kevers:
-                        raise ConfigurationError(f"unknown rotation member {mid}")
+    counselor.counsel(ghab=ghab, prefixer=prefixer, number=number,
+                      diger=Diger(qb64=rserder.said)).get()
+    hby.until(lambda: hby.db.cgms.get(keys=(ghab.pre, number.qb64)))
 
-                    mkever = self.hby.kevers[mid]  # get key state for given member
-                    migers.append(mkever.ndigers[0])
-                    rmids.append(mid)
+    if ghab.kever.delpre:
+        delivered(postman.sendEventToDelegator(hab=ghab, sender=ghab.mhab, fn=ghab.kever.sn))
+    flush(*sendings)
 
-                case [mid, sn]:
-                    if mid not in self.hby.kevers:
-                        raise ConfigurationError(f"unknown rotation member {mid}")
-
-                    dig = self.hby.db.kels.getLast(keys=mid, on=int(sn))
-                    if dig is None:
-                        raise ConfigurationError(f"non-existant event {sn} for rotation member {mid}")
-                    dig = dig.encode("utf-8")
-                    if (serder := self.hby.db.evts.get(keys=dgKey(mid, bytes(dig)))) is None or not serder.estive:
-                        raise ConfigurationError(f"invalid event {sn} for rotation member {mid}")
-
-                    migers.append(serder.ndigers[0])
-                    rmids.append(mid)
-
-                case _:
-                    raise ConfigurationError(f"invalid rmid representation {rmid}")
-
-        if ghab.mhab.pre not in smids:
-            raise ConfigurationError(f"{ghab.mhab.pre} not in signing members {smids} for this event")
-
-        prefixer = Prefixer(qb64=ghab.pre)
-        number = Number(sn=ghab.kever.sn+1)
-        kwa = dict(version=self.version, gvrsn=self.version) if self.version is not None else {}
-        rot = ghab.rotate(isith=self.isith, nsith=self.nsith,
-                          toad=self.toad, cuts=list(self.cuts), adds=list(self.adds), data=self.data,
-                          verfers=merfers, digers=migers, framed=True, **kwa)
-
-        rserder = SerderKERI(raw=rot)
-        # Create a notification EXN message to send to the other agents
-        exn, ims = multisigRotateExn(ghab=ghab,
-                                     smids=smids,
-                                     rmids=rmids,
-                                     rot=bytearray(rot),
-                                     version=Vrsn_1_0,
-                                     kind=Kinds.json)
-        local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + ims),
-                                                framed=True,
-                                                processive=False)[0]
-        self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                              tsgs=local.tsgs, cigars=local.cigars,
-                              essrs=local.essrs)
-        self.mux.add(local.serder)
-        others = list(oset(smids + (rmids or [])))
-
-        others.remove(ghab.mhab.pre)
-
-        for recpt in others:  # Send event AND notification message to others
-            self.postman.send(src=ghab.mhab.pre,
-                              dest=recpt,
-                              topic="multisig",
-                              serder=exn,
-                              attachment=bytearray(ims))
-
-        self.counselor.start(ghab=ghab, prefixer=prefixer, number=number, diger=Diger(qb64=rserder.said))
-
-        while True:
-            saider = self.hby.db.cgms.get(keys=(ghab.pre, number.qb64))
-            if saider is not None:
-                break
-
-            yield self.tock
-
-        if ghab.kever.delpre:
-            yield from self.postman.sendEventToDelegator(hab=ghab, sender=ghab.mhab, fn=ghab.kever.sn)
-
-        print()
-        printIdentifier(self.hby, ghab.pre)
-        self.remove(self.toRemove)
+    print()
+    printIdentifier(hby, ghab.pre)

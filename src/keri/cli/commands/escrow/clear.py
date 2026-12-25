@@ -6,8 +6,7 @@ keri.kli.commands.escrow module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby, Parsery
 
@@ -30,17 +29,14 @@ def handler(args):
 
         if yn not in ("y", "Y"):
             print("...exiting")
-            return []
+            return
 
-    kwa = dict(args=args)
-    return [doing.doify(clear, **kwa)]
+    clear(args)
 
 
-def clear(tymth, tock=0.0, **opts):
+def clear(args):
     """ Command line clear handler
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

@@ -6,8 +6,7 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import Parsery, existingHby
 
@@ -22,14 +21,10 @@ def list_oobis(args):
     """ Command line list handler
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(oobis, **kwa)]
+    oobis(args)
 
 
-def oobis(tymth, tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
+def oobis(args):
     name = args.name
     base = args.base
     bran = args.bran

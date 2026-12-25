@@ -6,16 +6,14 @@ keri.kli.commands module
 import argparse
 import random
 import sys
-import time
 
-from hio.base import doing
-from hio.help import decking, ogler
+import pykka
 
-from ...common import Parsery, Colors, setupHby
+from ....help import ogler
 
-from ....app import (MailboxDirector, HaberyDoer,
-                     GroupHab, Poster, States, 
-                     messenger, diffState)
+from ...common import Parsery, Colors, setupHby, closing
+
+from ....app import MailboxDirector, GroupHab, States, messenger, diffState
 
 logger = ogler.getLogger()
 
@@ -24,41 +22,11 @@ parser = argparse.ArgumentParser(description='Perform a one time watch of all cu
 parser.set_defaults(handler=lambda args: watch(args))
 
 def watch(args):
-    name = args.name
+    """ Command line handler for comparing local key states with those of the witnesses """
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran)) as hby:
+        MailboxDirector.start(hby=hby, topics=["/replay", "/receipt", "/reply"])
 
-    qryDoer = WatchDoer(name=name, base=args.base, bran=args.bran)
-    return [qryDoer]
-
-
-class WatchDoer(doing.DoDoer):
-
-    def __init__(self, name, base, bran, **kwa):
-        doers = []
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.cues = decking.Deck()
-
-        self.mbd = MailboxDirector(hby=self.hby, topics=["/replay", "/receipt", "/reply"])
-        self.postman = Poster(hby=self.hby)
-        doers.extend([self.hbyDoer, self.mbd, self.postman, doing.doify(self.cueDo)])
-
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.watchDo)])
-        super(WatchDoer, self).__init__(doers=doers, **kwa)
-
-    def watchDo(self, tymth, tock=0.0, **opts):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-        Usage:
-            add result of doify on this method to doers list
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        for hab in self.hby.habs.values():
+        for hab in hby.habs.values():
             print(f"Processing {hab.name} ({hab.pre})")
             if len(hab.kever.wits) == 0:
                 print("\tNo witnesses, skipping.")
@@ -78,40 +46,20 @@ class WatchDoer(doing.DoDoer):
                     hab.db.ksns.rem((saider.qb64,))
 
                 witer = messenger(hab, wit)
-                self.extend([witer])
-
                 msg = hab.query(pre=hab.pre, src=wit, route="ksn")
-                witer.msgs.append(bytearray(msg))
+                try:
+                    witer.send(bytearray(msg)).get(timeout=10)
+                except pykka.Timeout:
+                    pass
+                witer.linger.defer()  # the answer may come by the same connection
 
-                start = time.perf_counter()
-                while not witer.idle:
-                    end = time.perf_counter()
-                    if end - start > 10:
-                        break
-
-                    yield self.tock
-
-                self.remove([witer])
-
-                start = time.perf_counter()
-                skip = False
-                while True:
-                    if (saider := hab.db.knas.get(keys)) is not None:
-                        break
-
-                    end = time.perf_counter()
-                    if end - start > 10:
-                        sys.stdout.write(f"{Colors.FAIL} no response received{Colors.ENDC}")
-                        sys.stdout.flush()
-                        skip = True
-                        break
-
-                    yield self.tock
+                try:
+                    saider = hby.until(lambda: hab.db.knas.get(keys), timeout=10)
+                except pykka.Timeout:
+                    print(f"{Colors.FAIL} no response received{Colors.ENDC}")
+                    continue
 
                 print("")
-
-                if skip:
-                    continue
 
                 mystate = hab.kever.state()
                 witstate = hab.db.ksns.get((saider.qb64,))
@@ -148,12 +96,12 @@ class WatchDoer(doing.DoDoer):
                 state = random.choice(ahds)
                 print("If and only if you were expecting to locally be behind your witnesses (multisig for example)")
                 print("the following command can be used to locally catch up with your witness:")
-                print(f"\n\tkli multisig update --name {self.hby.name} --alias {hab.name} --wit {state.wit} --sn "
+                print(f"\n\tkli multisig update --name {hby.name} --alias {hab.name} --wit {state.wit} --sn "
                       f"{state.sn} --said {state.dig}\n")
 
                 if len(bhds) > 0:
                     print("You have some witnesses that are also behind you, catch them up afterwards with:")
-                    print(f"\n\tkli submit --name {self.hby.name} --alias {hab.name}\n")
+                    print(f"\n\tkli submit --name {hby.name} --alias {hab.name}\n")
 
             elif len(bhds) > 0:
                 print("The following witnesses are behind the local KEL:")
@@ -161,36 +109,10 @@ class WatchDoer(doing.DoDoer):
                     print(f"\tWitness {state.wit} at Seq No. {state.sn} with digest: {state.dig}")
 
                 print("Recommend the following command to catch up witnesses:")
-                print(f"\n\tkli submit --name {self.hby.name} --alias {hab.name}\n")
+                print(f"\n\tkli submit --name {hby.name} --alias {hab.name}\n")
 
             else:
                 print(f"Local key state is consistent with the {len(states)} (out of "
                       f"{len(hab.kever.wits)} total) witnesses that responded")
 
             print()
-
-        self.remove(self.toRemove)
-
-        return
-
-    def cueDo(self, tymth, tock=0.0, **opts):
-        """
-
-        Handle cues coming out of our external Mailbox listener and forward to controller
-        mailbox if appropriate
-
-        """
-        self.wind(tymth)
-        self.tock = tock
-        yield self.tock
-
-        while True:
-            while self.mbd.kvy.cues:
-                cue = self.mbd.kvy.cues.popleft()
-                cueKin = cue["kin"]  # type or kind of cue
-                if cueKin == "keyStateSaved":
-                    pass
-                    # print("KSN Saved")
-
-                yield self.tock
-            yield self.tock

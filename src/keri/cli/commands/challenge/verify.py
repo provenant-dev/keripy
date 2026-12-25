@@ -5,19 +5,19 @@ keri.kli.commands module
 
 """
 import argparse
+import time
 import datetime
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ....app import MailboxDirector, Organizer, Signaler
+from ....app import MailboxDirector, Signaler
 from ....kering import Kinds
 from ....app.challenging import loadHandlers
 from ....help import helping
 from ....peer import Exchanger
 
-from ...common import setupHby, Parsery, parseVersion
+from ...common import setupHby, Parsery, parseVersion, closing, contactPrefix
 from .generate import generateWords
 
 
@@ -45,103 +45,66 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def verify(args):
-    """ Command line list credential registries handler
+    """ Command line handler for waiting for the response to a challenge """
+    verifyResponse(name=args.name, base=args.base, bran=args.bran, words=args.words,
+                   generate=args.generate, strength=args.strength, out=args.out,
+                   signer=args.signer, version=args.version)
 
+
+def verifyResponse(name, base, bran, words, generate, strength, out, signer, version=None):
+    """ Wait at most five minutes for signed challenge words
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        words (str|None): of the challenge separated by spaces
+        generate (bool): True means generate and print the words
+        strength (int): bits of strength of words to generate
+        out (str): format to print generated words in
+        signer (str): contact alias or qb64 identifier prefix of who has to respond
+        version (Versionage|None): protocol version of messages
     """
-    ld = VerifyDoer(name=args.name,
-                    base=args.base,
-                    bran=args.bran,
-                    words=args.words,
-                    generate=args.generate,
-                    strength=args.strength,
-                    out=args.out,
-                    signer=args.signer,
-                    version=args.version)
-    return [ld]
+    kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
 
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(db=hby.db, signaler=Signaler(), exc=exc)
+        MailboxDirector.start(hby=hby, topics=['/challenge'], exc=exc, **kwa)
 
-class VerifyDoer(doing.DoDoer):
+        sig = contactPrefix(hby, signer)
 
-    def __init__(self, name, base, bran, words, generate, strength, out, signer, version=None):
-
-        self.wordstr = words
-        self.words = words
-        self.generate = generate
-        self.strength = strength
-        self.out = out
-        self.signer = signer
-        self.hby = setupHby(name=name, base=base, bran=bran, version=version)
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        self.org = Organizer(hby=self.hby)
-        signaler = Signaler()
-
-        loadHandlers(db=self.hby.db, signaler=signaler, exc=self.exc)
-
-        kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
-        self.mbd = MailboxDirector(hby=self.hby, topics=['/challenge'], exc=self.exc, **kwa)
-
-        doers = [self.mbd, doing.doify(self.verifyDo)]
-
-        super(VerifyDoer, self).__init__(doers=doers)
-
-    def verifyDo(self, tymth, tock=0.0, **kwa):
-        """ Check for any credential messages in mailboxes and list all held credentials
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.signer in self.hby.kevers:
-            sig = self.signer
+        if generate:
+            words = generateWords(strength, out)
         else:
-            sig = self.org.findExact("alias", self.signer)
-            if len(sig) == 0:
-                raise ValueError(f"no contact found with alias {self.signer!r}")
-            if len(sig) > 1:
-                raise ValueError(f"multiple contacts match alias {self.signer!r}, use prefix instead")
-            sig = sig[0]['id']
-
-        if self.generate:
-            words = generateWords(self.strength, self.out)
-        else:
-            words = self.words.split(" ")
+            words = words.split(" ")
 
         end = helping.nowUTC() + datetime.timedelta(seconds=300)
-        sys.stdout.write(f"Checking mailboxes for any challenge responses")
+        sys.stdout.write("Checking mailboxes for any challenge responses")
         sys.stdout.flush()
+
         found = False
         while helping.nowUTC() < end:
             sys.stdout.write(".")
             sys.stdout.flush()
 
-            digers = self.hby.db.reps.get(keys=(sig,))
-            for diger in digers:
-                exn = self.hby.db.exns.get(keys=(diger.qb64,))
+            for diger in hby.db.reps.get(keys=(sig,)):
+                exn = hby.db.exns.get(keys=(diger.qb64,))
                 if words == exn.ked['a']['words']:
                     found = True
-                    self.hby.db.chas.add(keys=(sig,), val=diger)
+                    hby.db.chas.add(keys=(sig,), val=diger)
                     break
 
             if found:
                 break
 
-            yield 2.0
+            time.sleep(2.0)
+
         print("\n")
 
         if found:
-            print(f"Signer {self.signer} successfully responded to challenge words: '{words}'")
+            print(f"Signer {signer} successfully responded to challenge words: '{words}'")
         else:
-            print(f"No response found from {self.signer}")
+            print(f"No response found from {signer}")
 
         print()
-        self.remove([self.mbd, self.exc])

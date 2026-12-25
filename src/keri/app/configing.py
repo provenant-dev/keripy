@@ -8,8 +8,7 @@ import os
 import cbor2 as cbor
 import hjson
 import msgpack
-from hio.base import filing, doing
-
+from ..help import filing
 from ..help import ogler
 
 logger = ogler.getLogger()
@@ -215,46 +214,3 @@ class Configer(filing.Filer):
                              f"not '.json', '.mgpk', or 'cbor'.")
         return it
 
-
-class ConfigerDoer(doing.Doer):
-    """Doer that manages the lifecycle of a :class:`Configer` instance.
-
-    Opens the ``Configer`` on :meth:`enter` if it is not already open, and
-    closes it on :meth:`exit`, clearing the underlying file if the
-    ``Configer`` was opened in temporary mode.
-
-    Attributes:
-        done (bool): Completion flag. ``True`` when the doer has finished
-            normally; ``False`` when it exited early due to close or abort.
-        configer (Configer): The managed ``Configer`` instance.
-
-    Properties:
-        tyme (float): Relative cycle time obtained from the injected
-            ``tymth`` closure.
-        tymth (callable): Closure returned by ``Tymist.tymeth()``. Calling
-            it returns the associated ``Tymist.tyme`` value.
-        tock (float): Desired interval in seconds between runs. Zero means
-            run as soon as possible. Must be non-negative."""
-
-    def __init__(self, configer, **kwa):
-        """Initialize the doer with a ``Configer`` instance.
-
-        Parameters:
-            configer (Configer): The ``Configer`` instance to manage.
-            **kwa: Additional keyword arguments forwarded to
-                :class:`doing.Doer`."""
-        super(ConfigerDoer, self).__init__(**kwa)
-        self.configer = configer
-
-    def enter(self, *, temp=None):
-        """Open the ``Configer`` if it is not already open.
-
-        Parameters:
-            temp (bool, optional): Unused. Present for interface compatibility
-                with the base ``Doer`` lifecycle. Defaults to ``None``."""
-        if not self.configer.opened:
-            self.configer.reopen()
-
-    def exit(self):
-        """Close the ``Configer``, clearing its file if opened in temp mode."""
-        self.configer.close(clear=self.configer.temp)

@@ -10,13 +10,13 @@ import logging
 import os
 import sys
 
-from hio.help import ogler
+from ....help import ogler
 
 from keri import __version__
 
 from ...common import Parsery, setupHby
 
-from ....app import (Habery, HaberyDoer, Keeper, Configer,
+from ....app import (Habery, Keeper, Configer,
                      runController, setupWitness)
 from ....kering import AuthError
 
@@ -133,18 +133,15 @@ def runWitness(name="witness", base="", alias="witness", bran="", tcp=5631, http
                                 f"pass --passcode or omit --no-prompt in an interactive terminal..")
             hby = setupHby(name=name, base=base, bran=bran, cf=cf, noPrompt=noPrompt)
 
-        hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        doers = [hbyDoer]
+        setupWitness(alias=alias,
+                     hby=hby,
+                     tcpPort=tcp,
+                     httpPort=http,
+                     keypath=keypath,
+                     certpath=certpath,
+                     cafilepath=cafilepath)
 
-        doers.extend(setupWitness(alias=alias,
-                                  hby=hby,
-                                  tcpPort=tcp,
-                                  httpPort=http,
-                                  keypath=keypath,
-                                  certpath=certpath,
-                                  cafilepath=cafilepath))
-
-        runController(doers=doers, expire=expire)
+        runController(hby, expire=expire)
     except Exception:
         # Log startup failures at CRITICAL with traceback.
         logger.critical("Witness %r failed to start", name, exc_info=True)

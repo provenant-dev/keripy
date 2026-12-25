@@ -2,68 +2,69 @@
 """
 KERI
 keri.app.agenting module
+
+Actors that talk to witnesses
 """
 import random
-from urllib.parse import urlparse, urljoin
-
-from hio.base import doing
-from hio.core import http
-from hio.core.tcp import clienting
-from hio.help import decking, Hict, ogler
+from http.client import HTTPException
+from urllib.parse import urlparse
 
 from socket import gaierror
 
-from .httping import Clienter, streamCESRRequests, CESR_DESTINATION_HEADER
-
+from ..acting import Actor
+from ..help import Hict, ogler
 from ..kering import (Schemes, Roles,
                       MissingEntryError, ConfigurationError, Colds, sniff)
 from ..core import eventing, parsing, coring, serdering
+
+from .clienting import HttpClient, TcpClient
+from .httping import streamCESRRequests, CESR_DESTINATION_HEADER
 
 
 logger = ogler.getLogger()
 
 
-class Receiptor(doing.DoDoer):
+class Receiptor(Actor):
     """
-    Receiptor is a parent task orchestrating both initial receipt retrieval of KEL events and
-    subsequent retrieval of receipts for specific events based on queries."""
+    Gets receipts from witnesses with the synchronous witness API, both the
+    initial receipts of KEL events and, on query, receipts of specific events.
 
-    def __init__(self, hby, msgs=None, gets=None, cues=None):
+    Example::
+
+        receiptor = Receiptor.start(hby=hby).proxy()
+        future = receiptor.receipt(pre, sn=0)
+    """
+
+    def __init__(self, hby):
         """
-        Initialize the Receiptor and create doers for processing and retrieving witness receipts.
-
         Parameters:
-            hby (Habery): Habery to pull identifiers and witnesses for those identifiers from
-            msgs (Deck): KEL event messages to publish to witnesses for receipting
-                Messages should have {"pre": <str>, "sn": <int>, "auths": <dict>}
-            gets (Deck): query messages of KEL events to retrieve receipts from witnesses for
-                Messages should have {"pre": <str>, "sn": <int>}
-            cues (Deck): outgoing cues of successful messages; currently the messages placed here are not used"""
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.gets = gets if gets is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
-        self.clienter = Clienter()
-
-        doers = [self.clienter, doing.doify(self.witDo), doing.doify(self.gitDo)]
+            hby (Habery): Habery to pull identifiers and witnesses for those identifiers from"""
+        super().__init__(db=hby.db)
         self.hby = hby
 
-        super(Receiptor, self).__init__(doers=doers)
+    def receipt(self, pre, sn=None, auths=None, done=None):
+        """Performs witness receipting of a KEL event.
 
-    def receipt(self, pre, sn=None, auths=None):
-        """Returns a generator performing witness receipting of KEL events.
-
-        This returns a generator that will submit the designated event to witnesses for receipts using
-        the synchronous witness API, then propagate the receipts to each of the other witnesses.
-        Delegates to .catchup to catch up any new witnesses to the current state of the KEL.
+        Submits the designated event to witnesses for receipts using the
+        synchronous witness API, then propagates the receipts to each of the
+        other witnesses. First catches up any new witnesses to the current state
+        of the KEL.
 
         Parameters:
             pre (str): qualified base64 identifier to gather receipts for
             sn: (Optiona[int]): sequence number of event to gather receipts for, latest is used if not provided
             auths: (Options[dict]): map of witness AIDs to (time,auth) tuples for providing TOTP auth for witnessing
+            done (CallableProxy|None): actor method called with pre and sn as
+                given once finished
 
         Returns:
             list: identifiers of witnesses that returned receipts."""
-        auths = auths if auths is not None else dict()
+        rcts = self._receipt(pre, sn, auths if auths is not None else dict())
+        if done is not None:
+            done.defer(pre, sn)
+        return rcts
+
+    def _receipt(self, pre, sn, auths):
         if pre not in self.hby.prefixes:
             raise MissingEntryError(f"{pre} not a valid AID")
 
@@ -77,125 +78,92 @@ class Receiptor(doing.DoDoer):
         wits = [wit.qb64 for wit in hab.kvy.fetchWitnessState(ser.pre, ser.sn)]
 
         if len(wits) == 0:
-            return
+            return []
 
         # If we are a rotation event, may need to catch new witnesses up to current key state
         if ser.ked['t'] in (coring.Ilks.rot,):
             adds = ser.ked["ba"]
             for wit in adds:
-                yield from self.catchup(ser.pre, wit)
+                self.catchup(ser.pre, wit)
 
         clients = dict()
-        doers = []
-        for wit in wits:
-            try:
-                client, clientDoer = httpClient(hab, wit)
-                clients[wit] = client
-                doers.append(clientDoer)
-                self.extend([clientDoer])
-            except (MissingEntryError, gaierror) as e:
-                logger.error(f"unable to create http client for witness {wit}: {e}")
+        try:
+            for wit in wits:
+                try:
+                    clients[wit] = httpClient(hab, wit, spawn=self.spawn)
+                except (MissingEntryError, gaierror) as e:
+                    logger.error(f"unable to create http client for witness {wit}: {e}")
 
-        # send to each witness and gather receipts
-        rcts = dict()
-        for wit, client in clients.items():
-            headers = dict()
-            if wit in auths:
-                headers["Authorization"] = auths[wit]
+            # send to all witnesses at once, then gather receipts in order
+            futures = dict()
+            for wit, client in clients.items():
+                headers = dict()
+                if wit in auths:
+                    headers["Authorization"] = auths[wit]
+                futures[wit] = streamCESRRequests(client=client, dest=wit, ims=bytearray(msg),
+                                                  path="/receipts", headers=headers)
 
-            streamCESRRequests(client=client, dest=wit, ims=bytearray(msg), path="/receipts", headers=headers)
-            while not client.responses:
-                yield self.tock
+            rcts = []
+            for wit, reps in futures.items():
+                rep = [self.wait(rep) for rep in reps][0]
+                if rep.status == 200:
+                    hab.psr.parseOne(bytearray(rep.body))
+                    rcts.append(wit)
+                else:
+                    print(f"invalid response {rep.status} from witnesses {wit}")
 
-            rep = client.respond()
-            if rep.status == 200:
-                hab.psr.parseOne(bytearray(rep.body))
-                rcts[wit] = None
-            else:
-                print(f"invalid response {rep.status} from witnesses {wit}")
+            wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
+            wigerByWit = {wits[wiger.index]: wiger for wiger in wigers}
 
-        wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
-        wigerByWit = {wits[wiger.index]: wiger for wiger in wigers}
+            # send retrieved receipts to all other witnesses
+            futures = []
+            for wit in rcts:
+                ewits = [w for w in wits if w != wit and w in wigerByWit]
+                wigers = [wigerByWit[w] for w in ewits]
+                if not wigers:
+                    continue
+                msg = receiptsMsg(self.hby.db, ser, sn, wit, ewits, wigers)
+                futures.extend(streamCESRRequests(client=clients[wit], dest=wit, ims=msg))
+            for future in futures:
+                self.wait(future)
+        finally:
+            self.dismiss(*clients.values())
 
-        # send retrieved receipts to all other witnesses
-        for wit in rcts:
-            ewits = [w for w in wits if w != wit and w in wigerByWit]
-            wigers = [wigerByWit[w] for w in ewits]
-            if not wigers:
-                continue
+        return rcts
 
-            msg = bytearray()
-            if ser.ked['t'] in (coring.Ilks.icp, coring.Ilks.dip):  # introduce new witnesses
-                msg.extend(schemes(self.hby.db, eids=ewits))
-            elif ser.ked['t'] in (coring.Ilks.rot, coring.Ilks.drt) and \
-                    ("ba" in ser.ked and wit in ser.ked["ba"]):  # Newly added witness, introduce to all
-                msg.extend(schemes(self.hby.db, eids=ewits))
-
-            rserder = eventing.receipt(pre=hab.pre,
-                                       sn=sn,
-                                       said=ser.said,
-                                       version=ser.pvrsn,
-                                       kind=ser.kind)
-            msg.extend(eventing.messagize(serder=rserder, wigers=wigers,
-                                          framed=True, gvrsn=ser.pvrsn))
-
-            client = clients[wit]
-
-            sent = streamCESRRequests(client=client, dest=wit, ims=bytearray(msg))
-            while len(client.responses) < sent:
-                yield self.tock
-
-        self.remove(doers)
-
-        return rcts.keys()
-
-    def get(self, pre, sn=None):
-        """
-        Queries a random witness for the receipt of the event at the sequence number for a prefix.
-
-        Returns:
-            a generator requesting receipts for event identified by pre and sn
+    def get(self, pre, sn=None, done=None):
+        """ Returns True if one of the receipts for the event was fetched from a randomly
+        selected witness.
 
         Parameters:
-            pre (str): qualified base64 identifier to gather a receipt for
-            sn: (Optiona[int]): sequence number of event to gather receipts for, latest is used if not provided"""
+            pre (str): qualified base64 identifier to gather receipts for
+            sn (Optional[int]): sequence number of event to gather receipts for, latest if not provided
+            done (CallableProxy|None): actor method called with (pre, sn) when
+                finished, whether or not there were receipts"""
         if pre not in self.hby.prefixes:
             raise MissingEntryError(f"{pre} not a valid AID")
 
         hab = self.hby.habs[pre]
         sn = sn if sn is not None else hab.kever.sner.num
         wits = hab.kever.wits
-
-        if len(wits) == 0:
-            return
-
-        wit = random.choice(hab.kever.wits)
-        urls = hab.fetchUrls(eid=wit, scheme=Schemes.https) or hab.fetchUrls(eid=wit, scheme=Schemes.http)
-        if not urls:
-            raise MissingEntryError(f"unable to query witness {wit}, no http endpoint")
-
-        base = urls[Schemes.https] if Schemes.https in urls else urls[Schemes.http]
-        url = urljoin(base, f"/receipts?pre={pre}&sn={sn}")
-
-        client = self.clienter.request("GET", url)
-        while not client.responses:
-            yield self.tock
-
-        rep = client.respond()
-        if rep.status == 200:
-            rct = bytearray(rep.body)
-            hab.psr.parseOne(bytearray(rct))
-
-        self.clienter.remove(client)
-        return rep.status == 200
+        found = False
+        if wits:
+            client = httpClient(hab, random.choice(wits), spawn=self.spawn)
+            try:
+                rep = self.wait(client.request("GET", f"/receipts?pre={pre}&sn={sn}"))
+                if rep.status == 200:
+                    hab.psr.parseOne(bytearray(rep.body))
+                    found = True
+            finally:
+                self.dismiss(client)
+        if done is not None:
+            done.defer(pre, sn)
+        return found
 
     def catchup(self, pre, wit):
         """
-        A generator that catches up a target witness with the latest KEL state of a prefix.
+        Catches up a target witness with the latest KEL state of a prefix.
         When adding a new Witness use this method to catch the witness up to the current state of the KEL
-
-        Returns:
-            a generator that sends the KEL to the witness
 
         Parameters:
             pre (str): qualified base64 AID of the KEL to send
@@ -204,357 +172,217 @@ class Receiptor(doing.DoDoer):
             raise MissingEntryError(f"{pre} not a valid AID")
 
         hab = self.hby.habs[pre]
-
-        client, clientDoer = httpClient(hab, wit)
-        self.extend([clientDoer])
-
-        for fmsg in hab.db.clonePreIter(pre=pre, version=hab.kever.serder.pvrsn):
-            streamCESRRequests(client=client, dest=wit, ims=bytearray(fmsg))
-            while not client.responses:
-                yield self.tock
-            client.respond()
-
-        self.remove([clientDoer])
-
-    def witDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        A generator that obtains witness receipts for one key event message at a tyme by processing all messages in
-        the .msgs buffer and adds processed messages to cues. Catches up any new witnesses in "adds"
-        to the current state of the KEL using self.catchup.
-        Intended to be used with doify to create a generator Doer.
-        Delegates to the internal receipt generator function.
-
-        Returns:
-            a Hio generator function to be used as a Doer.
-
-        Parameters:
-            tymth (function): function returning cycle time for configuring this Doer's cycle time.
-            tock (float): cycle time for this Doer, default is 0.0 seconds.
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.msgs:
-                msg = self.msgs.popleft()
-                pre = msg["pre"]
-                sn = msg["sn"] if "sn" in msg else None
-                auths = msg["auths"] if "auths" in msg else None
-
-                yield from self.receipt(pre, sn, auths)
-                self.cues.push(msg)
-
-            yield self.tock
-
-    def gitDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        A generator that obtains a witness receipts for key event messages specified in the query messages in the
-        .gets buffer
-        Intended to be used with doify to create a generator Doer.
-
-        Returns:
-            a Hio generator function to be used as a Doer.
-
-        Parameters:
-            tymth (function): function returning cycle time for configuring this Doer's cycle time.
-            tock (float): cycle time for this Doer, default is 0.0 seconds.
-
-        Usage:
-            add result of doify on this method to doers list"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.gets:
-                msg = self.gets.popleft()
-                pre = msg["pre"]
-                sn = msg["sn"] if "sn" in msg else None
-
-                yield from self.get(pre, sn)
-
-            yield self.tock
+        client = httpClient(hab, wit, spawn=self.spawn)
+        try:
+            for fmsg in hab.db.clonePreIter(pre=pre, version=hab.kever.serder.pvrsn):
+                for rep in streamCESRRequests(client=client, dest=wit, ims=bytearray(fmsg)):
+                    self.wait(rep)
+        finally:
+            self.dismiss(client)
 
 
-class WitnessReceiptor(doing.DoDoer):
+class WitnessReceiptor(Actor):
     """
-    Sends receipt messages to all current witnesses of given identifier (from hab), waits
-    for receipts from each of those witnesses, and propagates those receipts to each
-    of the other witnesses after receiving the complete set.
+    Sends events to all current witnesses of given identifier, waits for receipts
+    from each of those witnesses, which arrive by way of a MailboxDirector, and
+    propagates those receipts to each of the other witnesses after receiving the
+    complete set."""
 
-    Removes all Doers and exits as Done once all witnesses have been sent the entire
-    receipt set.  Could be enhanced to have a `once` method that runs once and cleans up
-    and an `all` method that runs and waits for more messages to receipt."""
-
-    def __init__(self, hby, msgs=None, cues=None, force=False, auths=None, **kwa):
+    def __init__(self, hby, force=False, auths=None):
         """
-        For the current event, gather the current set of witnesses, send the event,
-        gather all receipts and send them to all other witnesses
-
         Parameters:
             hby (Habery): Habitat of the identifier to receipt witnesses
-            msgs (Deck): events to send the event and receipt to all witnesses
-                Messages should have {"pre": <str>, "sn": <int>, "auths": <dict>}
-            cues (Deck): outgoing cues of events confirmed as fully receipted
-                Messages have {"pre": <str>, "sn": <int>, "auths": <dict>}
             force (bool): True means to send witnesses all receipts even if we have a full complement.
             auths (dict): map of witness AIDs to (time,auth) tuples for providing TOTP auth for witnessing"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.force = force
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
         self.auths = auths if auths is not None else dict()
 
-        super(WitnessReceiptor, self).__init__(doers=[doing.doify(self.receiptDo)], **kwa)
-
-    def receiptDo(self, tymth=None, tock=0.0, **kwa):
+    def receipt(self, pre, sn=None):
         """
-        Sends events, their receipts, receipt signatures, delegation chain, and location record
+        Sends event, its receipts, receipt signatures, delegation chain, and location record
          URLs between witnesses in the set of current witnesses.
 
-        Returns:
-            a doifiable Hio generator to perform event and receipt sending.
-
-        Usage:
-            add result of doify on this method to doers list
-
         Parameters:
-            tymth (function): function returning cycle time for configuring this Doer's cycle time.
-            tock (float): cycle time for this Doer, default is 0.0 seconds."""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+            pre (str): qb64 identifier prefix whose event to receipt
+            sn (int|None): sequence number of event. None means latest
 
-        while True:
-            while self.msgs:
-                evt = self.msgs.popleft()
-                pre = evt["pre"]
+        Returns:
+            bool: True once fully receipted. False when there is nothing to do as
+                pre is not local or has no witnesses"""
+        if pre not in self.hby.habs:
+            return False
 
-                if pre not in self.hby.habs:
+        hab = self.hby.habs[pre]
+        sn = sn if sn is not None else hab.kever.sner.num
+        wits = hab.kever.wits
+
+        if len(wits) == 0:
+            return False
+
+        # Match attachment genus to the event body so v1-only witnesses can parse.
+        serder, _, _ = hab.getOwnEvent(sn=sn)
+        msg = hab.msgOwnEvent(sn=sn, framed=True, gvrsn=serder.pvrsn)
+        ser = serdering.SerderKERI(raw=msg)
+
+        # Check to see if we already have all the receipts we need for this event
+        def complete():
+            wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
+            return wigers if len(wigers) == len(wits) else None
+
+        witers = {wit: messenger(hab, wit, auth=self.auths.get(wit), spawn=self.spawn)
+                  for wit in wits}
+        try:
+            if (wigers := complete()) is not None:
+                # If we started with all our receipts, exit unless told to force
+                # resubmit of all receipts
+                if not self.force:
+                    return True
+            else:
+                for wit, witer in witers.items():
+                    for dmsg in hab.db.cloneDelegation(hab.kever):
+                        witer.send.defer(bytearray(dmsg))
+
+                    if ser.ked['t'] in (coring.Ilks.icp, coring.Ilks.dip) or \
+                            "ba" in ser.ked and wit in ser.ked["ba"]:  # Newly added witness, must send full KEL to catch up
+                        for fmsg in hab.db.clonePreIter(pre=pre, version=ser.pvrsn):
+                            witer.send.defer(bytearray(fmsg))
+
+                    witer.send.defer(bytearray(msg))  # make a copy
+
+                wigers = self.when(complete)
+
+            # generate all rct msgs to send to all witnesses
+            # make sure all witnesses have fully receipted KERL and know about each other
+            futures = []
+            for wit, witer in witers.items():
+                # receipts are stored in order of arrival, so go by index of witness
+                others = [(wits[wiger.index], wiger) for wiger in wigers
+                          if wits[wiger.index] != wit]
+                if not others:
                     continue
+                ewits, ewigers = map(list, zip(*others))
+                futures.append(witer.send(receiptsMsg(self.hby.db, ser, sn, wit,
+                                                      ewits, ewigers)))
+            for future in futures:
+                self.wait(future)
+        finally:
+            self.dismiss(*witers.values())
 
-                hab = self.hby.habs[pre]
-
-                sn = evt["sn"] if "sn" in evt else hab.kever.sner.num
-                wits = hab.kever.wits
-
-                if len(wits) == 0:
-                    continue
-
-                # Match attachment genus to the event body so v1-only witnesses can parse.
-                serder, _, _ = hab.getOwnEvent(sn=sn)
-                msg = hab.msgOwnEvent(sn=sn, framed=True, gvrsn=serder.pvrsn)
-                ser = serdering.SerderKERI(raw=msg)
-
-                witers = []
-                for wit in wits:
-                    auth = self.auths[wit] if wit in self.auths else None
-                    witer = messenger(hab, wit, auth=auth)
-                    witers.append(witer)
-                    self.extend([witer])
-
-                # Check to see if we already have all the receipts we need for this event
-                wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
-                completed = len(wigers) == len(wits)
-                if len(wigers) != len(wits):  # We have all the receipts, skip
-                    for idx, witer in enumerate(witers):
-                        wit = wits[idx]
-
-                        for dmsg in hab.db.cloneDelegation(hab.kever):
-                            witer.msgs.append(bytearray(dmsg))
-
-                        if ser.ked['t'] in (coring.Ilks.icp, coring.Ilks.dip) or \
-                                "ba" in ser.ked and wit in ser.ked["ba"]:  # Newly added witness, must send full KEL to catch up
-                            for fmsg in hab.db.clonePreIter(pre=pre, version=ser.pvrsn):
-                                witer.msgs.append(bytearray(fmsg))
-
-                        witer.msgs.append(bytearray(msg))  # make a copy
-                        _ = (yield self.tock)
-
-                    while True:
-                        wigers = hab.db.wigs.get(keys=(ser.preb, ser.saidb))
-                        if len(wigers) == len(wits):
-                            break
-                        _ = yield self.tock
-
-                # If we started with all our receipts, exit unless told to force resubmit of all receipts
-                if completed and not self.force:
-                    self.cues.push(evt)
-                    continue
-
-                # generate all rct msgs to send to all witnesses
-                awigers = wigers
-
-                # make sure all witnesses have fully receipted KERL and know about each other
-                for witer in witers:
-                    ewits = []
-                    wigers = []
-                    for i, wit in enumerate(wits):
-                        if wit == witer.wit:
-                            continue
-                        ewits.append(wit)
-                        wigers.append(awigers[i])
-
-                    if len(wigers) == 0:
-                        continue
-
-                    rctMsg = bytearray()
-
-                    # Now that the witnesses have not met each other, send them each other's receipts
-                    if ser.ked['t'] in (coring.Ilks.icp, coring.Ilks.dip):  # introduce new witnesses
-                        rctMsg.extend(schemes(self.hby.db, eids=ewits))
-                    elif ser.ked['t'] in (coring.Ilks.rot, coring.Ilks.drt) and \
-                            ("ba" in ser.ked and witer.wit in ser.ked["ba"]):  # Newly added witness, introduce to all
-                        rctMsg.extend(schemes(self.hby.db, eids=ewits))
-
-                    rserder = eventing.receipt(pre=ser.pre,
-                                               sn=sn,
-                                               said=ser.said,
-                                               version=ser.pvrsn,
-                                               kind=ser.kind)
-                    rctMsg.extend(eventing.messagize(serder=rserder, wigers=wigers,
-                                                     framed=True, gvrsn=ser.pvrsn))
-
-                    witer.msgs.append(rctMsg)
-                    _ = (yield self.tock)
-
-                while True:
-                    done = True
-                    for witer in witers:
-                        if not witer.idle:
-                            yield 1.0
-                            done = False
-                            break
-                    if done:
-                        break
-
-                self.remove(witers)
-
-                self.cues.push(evt)
-                yield self.tock
-
-            yield self.tock
+        return True
 
 
-class WitnessInquisitor(doing.DoDoer):
+def receiptsMsg(db, ser, sn, wit, ewits, wigers):
+    """Returns message for witness wit with the receipts by other witnesses.
+
+    Parameters:
+        db (Baser): with location schemes of witnesses
+        ser (SerderKERI): of receipted event
+        sn (int): of receipted event
+        wit (str): qb64 of witness to send to
+        ewits (list[str]): qb64 of each other witness
+        wigers (list[Siger]): receipts by those other witnesses"""
+    msg = bytearray()
+
+    # Now that the witnesses have not met each other, send them each other's receipts
+    if ser.ked['t'] in (coring.Ilks.icp, coring.Ilks.dip):  # introduce new witnesses
+        msg.extend(schemes(db, eids=ewits))
+    elif ser.ked['t'] in (coring.Ilks.rot, coring.Ilks.drt) and \
+            ("ba" in ser.ked and wit in ser.ked["ba"]):  # Newly added witness, introduce to all
+        msg.extend(schemes(db, eids=ewits))
+
+    rserder = eventing.receipt(pre=ser.pre,
+                               sn=sn,
+                               said=ser.said,
+                               version=ser.pvrsn,
+                               kind=ser.kind)
+    msg.extend(eventing.messagize(serder=rserder, wigers=wigers,
+                                  framed=True, gvrsn=ser.pvrsn))
+    return msg
+
+
+class WitnessInquisitor(Actor):
     """
     Sends KEL and TEL query messages to different types of targets whether witnesses, controllers, or agents
     based on the locally available endpoint role records for the query target.
     Queries are performed by sending query messages either to a random witness or to the controller or agent that is the target of the query.
 
-    Removes all Doers and exits as Done once the query target has been sent the query message
-
     TODO: possibly rename based on the fact that multiple types of targets are supported (controller, agent, witness)"""
 
-    def __init__(self, hby, msgs=None, klas=None, **kwa):
+    def __init__(self, hby):
         """
-        Initialize the WitnessInquisitor with the given parameters.
+        Parameters:
+            hby (Habery): Habery context to use to retrieve the source Hab for reading endpoint role records"""
+        super().__init__(db=hby.db)
+        self.hby = hby
+
+    def inquire(self, pre, target, r, q, src=None, hab=None, wits=None, kwa=None):
+        """
+        Signs and sends a KEL or TEL query message to the query target. Uses a
+        randomly selected witness if the query target is a witness, or uses the
+        specified controller or agent when a controller or agent is specified.
 
         Parameters:
-            hby (Habery): Habery context to use to retrieve the source Hab for reading endpoint role records
-            klas (class): Type of messenger to use to send messages; defaults to HTTPMessenger; currently unused
-            msgs (decking.Deck): query message buffer to be sent to the target or a random witness
+            pre (str): qb64 identifier prefix whose endpoints to query
+            target (str): qb64 identifier prefix being queried for
+            r (str): query route
+            q (dict): query parameters
+            src (str): qb64 identifier prefix of local source of query
+            hab (Hab): Hab to use instead of src
+            wits (list): witnesses to query
+            kwa (dict): additional parameters of Hab.query
 
-        Attributes:
-            hby (Habery): Habery context to use to retrieve the source Hab for reading endpoint role records
-            klas (class): Type of messenger to use to send messages; defaults to HTTPMessenger; currently unused
-            msgs (decking.Deck): query message buffer to be sent to the target or a random witness
-            sent (decking.Deck): buffer for sent messages to track sent queries"""
-        self.hby = hby
-        self.klas = klas if klas is not None else HTTPMessenger
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.sent = decking.Deck()
-
-        super(WitnessInquisitor, self).__init__(doers=[doing.doify(self.msgDo)], **kwa)
-
-    def msgDo(self, tymth=None, tock=1.0, **opts):
-        """
-        Signs and sends provided KEL and TEL query messages to query targets using HTTPMessenger or
-        TCPMessenger. Uses  a randomly selected witness if the query target is a witness, or uses
-        the specified controller or agent when a controller or agent is specified.
-
-        Returns a Hio generator function that runs until all messages in .msgs are processed.
-
-        Usage:
-            add result of doify on this method to doers list"""
+        Returns:
+            list: Responses. None when the query could not be sent"""
         from .forwarding import introduce
 
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+        if hab is None and (hab := self.hby.habByPre(src)) is None:
+            return None
 
-        while True:
-            while not self.msgs:
-                yield self.tock
+        if not wits and pre not in self.hby.kevers:
+            logger.error(f"must have KEL for identifier to query {pre}")
+            return None
 
-            evt = self.msgs.popleft()
-            pre = evt["pre"]
-            target = evt["target"]
-            src = evt["src"]
-            r = evt["r"]
-            q = evt["q"]
-            wits = evt["wits"] if "wits" in evt else None
-            kwa = evt["kwa"] if "kwa" in evt else dict()
-
-            if "hab" in evt:
-                hab = evt["hab"]
-            elif (hab := self.hby.habByPre(src)) is None:
-                continue
-
-            if not wits and pre not in self.hby.kevers:
-                logger.error(f"must have KEL for identifier to query {pre}")
-                continue
-
-            if not wits:
-                ends = hab.endsFor(pre=pre)
-                if Roles.controller in ends:
-                    end = ends[Roles.controller]
-                elif Roles.agent in ends:
-                    end = ends[Roles.agent]
-                elif Roles.witness in ends:
-                    end = ends[Roles.witness]
-                else:
-                    logger.error(f"unable query: can not find a valid role for {pre}")
-                    continue
-
-                if len(end.items()) == 0:
-                    logger.error(f"must have endpoint to query for pre={pre}")
-                    continue
-
-                ctrl, locs = random.choice(list(end.items()))
-                if len(locs.items()) == 0:
-                    logger.error(f"must have location in endpoint to query for pre={pre}")
-                    continue
-
-                witer = messengerFrom(hab=hab, pre=ctrl, urls=locs)
+        if not wits:
+            ends = hab.endsFor(pre=pre)
+            for role in (Roles.controller, Roles.agent, Roles.witness):
+                if role in ends:
+                    end = ends[role]
+                    break
             else:
-                wit = random.choice(wits)
-                witer = messenger(hab, wit)
+                logger.error(f"unable query: can not find a valid role for {pre}")
+                return None
 
-            self.extend([witer])
+            if len(end.items()) == 0:
+                logger.error(f"must have endpoint to query for pre={pre}")
+                return None
 
-            msg = hab.query(target, src=witer.wit, route=r, query=q, **kwa)  # Query for remote pre Event
+            wit, locs = random.choice(list(end.items()))
+            if len(locs.items()) == 0:
+                logger.error(f"must have location in endpoint to query for pre={pre}")
+                return None
 
-            kel = introduce(hab, witer.wit, gvrsn=self.hby.version)
-            if kel:
-                witer.msgs.append(bytearray(kel))
+            witer = messengerFrom(hab=hab, pre=wit, urls=locs, spawn=self.spawn)
+        else:
+            wit = random.choice(wits)
+            witer = messenger(hab, wit, spawn=self.spawn)
 
-            witer.msgs.append(bytearray(msg))
-
-            while not witer.sent:
-                yield self.tock
-
-            self.sent.append(witer.sent.popleft())
-
-            yield self.tock
+        try:
+            msg = hab.query(target, src=wit, route=r, query=q, **(kwa or {}))  # Query for remote pre Event
+            if kel := introduce(hab, wit, gvrsn=self.hby.version):
+                self.wait(witer.send(bytearray(kel)))
+            return self.wait(witer.send(bytearray(msg)))
+        except (HTTPException, OSError) as ex:
+            logger.error("Error sending query to %s: %s", wit, ex)
+            return None
+        finally:
+            witer.linger.defer()  # over TCP the answer comes by the same connection
 
     def query(self, pre, r="logs", sn='0', fn='0', src=None, hab=None, anchor=None, wits=None, **kwa):
         """
-        Create a KEL query (`qry`) message against the attester for the prefix (`pre`) and place on the internal .msgs
-        queue for processing by the .msgDo doer. May also contain an anchor to use to locate a key event.
+        Create a KEL query (`qry`) message against the attester for the prefix (`pre`) and send it.
+        May also contain an anchor to use to locate a key event.
         May specify the hab to use for signing and retrieving endpoint role records.
 
         Parameters:
@@ -565,21 +393,19 @@ class WitnessInquisitor(doing.DoDoer):
             src (str): qb64 identifier prefix of source of query
             hab (Hab): Hab to use instead of src, if provided, to retrieve endpoint role records from and to perform signing
             anchor (Seal): anchored Seal to search for in the query target
-            wits (list): witnesses to query"""
+            wits (list): witnesses to query
+
+        Returns:
+            list: Responses. None when the query could not be sent"""
         qry = dict(s=sn, fn=fn)
         if anchor is not None:
             qry["a"] = anchor
-
-        msg = dict(src=src, pre=pre, target=pre, r=r, q=qry, wits=wits, kwa=kwa)
-        if hab is not None:
-            msg["hab"] = hab
-
-        self.msgs.append(msg)
+        return self.inquire(pre=pre, target=pre, r=r, q=qry, src=src, hab=hab, wits=wits, kwa=kwa)
 
     def telquery(self, ri, src=None, i=None, r="tels", hab=None, pre=None, wits=None, **kwa):
         """
         Create a TEL Query message to search against a given registry, issuer, route, in the target
-        prefixe's (`pre`) records, and add that query message on the internal .msgs queue.
+        prefixe's (`pre`) records, and send it.
         May specify the hab to use for signing and retrieving endpoint role records.
 
         Parameters:
@@ -589,376 +415,195 @@ class WitnessInquisitor(doing.DoDoer):
             r (str): query route
             hab (Hab): Hab to use instead of src, if provided, to retrieve endpoint role records from and to perform signing
             pre (str): qb64 identifier prefix of the target being queried
-            wits (list): witnesses to query"""
-        qry = dict(ri=ri)
-        msg = dict(src=src, pre=pre, target=i, r=r, wits=wits, q=qry, kwa=kwa)
-        if hab is not None:
-            msg["hab"] = hab
-
-        self.msgs.append(msg)
-
-
-class WitnessPublisher(doing.DoDoer):
-    """
-    Sends messages to all current witnesses of given identifier (from hab) and exits.
-
-    Removes all Doers and exits as Done once all witnesses have been sent the message.
-    Could be enhanced to have a `once` method that runs once and cleans up
-    and an `all` method that runs and waits for more messages to receipt."""
-
-    def __init__(self, hby, msgs=None, cues=None, **kwa):
-        """Initialize with publish queue (msgs) and completion cues.
-
-        Parameters:
-            hby (Habery): Habitat of the identifier to populate witnesses
-            msgs (Deck): incoming messages to publish to witnesses
-            cues (Deck): outgoing cues of successful messages"""
-        self.hby = hby
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
-        self.witers = []
-        super(WitnessPublisher, self).__init__(doers=[doing.doify(self.sendDo)], **kwa)
-
-    def sendDo(self, tymth=None, tock=0.0, **opts):
-        """Doer loop that sends queued messages to each witness.
-
-        Pushes the original request to self.cues to signal completion"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.msgs:
-                evt = self.msgs.popleft()
-                pre = evt["pre"]
-                msg = evt["msg"]
-
-                if pre not in self.hby.habs:
-                    continue
-
-                hab = self.hby.habs[pre]
-                wits = hab.kever.wits
-
-                for wit in wits:
-                    witer = messenger(hab, wit)
-                    self.witers.append(witer)
-                    witer.msgs.append(bytearray(msg))  # make a copy so everyone munges their own
-                    self.extend([witer])
-
-                    _ = (yield self.tock)
-
-                while self.witers:
-                    for witer in self.witers.copy():
-                        if witer.idle:
-                            self.remove([witer])
-                            self.witers.remove(witer)
-                    if self.witers:
-                        yield self.tock
-                self.cues.push(evt)
-
-                yield self.tock
-
-            yield self.tock
-
-    def sent(self, said):
-        """ Check if message with given SAID was sent
-
-        Parameters:
-            said (str): qb64 SAID of message to check for
+            wits (list): witnesses to query
 
         Returns:
-            bool: True if the message SAID has been sent"""
-
-        for cue in self.cues:
-            if cue["said"] == said:
-                return True
-
-        return False
-
-    @property
-    def idle(self):
-        return not self.msgs and not self.witers
+            list: Responses. None when the query could not be sent"""
+        return self.inquire(pre=pre, target=i, r=r, q=dict(ri=ri), src=src, hab=hab, wits=wits, kwa=kwa)
 
 
-class TCPMessenger(doing.DoDoer):
-    """Send outbound CESR messages to a witness via TCP and parse inbound receipts."""
+class WitnessPublisher(Actor):
+    """
+    Sends messages to all current witnesses of given identifier (from hab)."""
 
-    def __init__(self, hab, wit, url, msgs=None, sent=None, doers=None, **kwa):
-        """Initialize TCP messenger with queues and parser wiring.
+    def __init__(self, hby):
+        """
+        Parameters:
+            hby (Habery): Habitat of the identifier to populate witnesses"""
+        super().__init__(db=hby.db)
+        self.hby = hby
 
+    def publish(self, pre, msg, done=None, said=None):
+        """Send msg to each witness of local identifier pre
+
+        Parameters:
+            pre (str): qb64 identifier prefix whose witnesses to send to
+            msg (bytes): to send
+            done (CallableProxy|None): actor method called with said once sent
+            said (str|None): identifies the message to done
+
+        Returns:
+            bool: True once sent. False when pre is not local"""
+        if pre not in self.hby.habs:
+            return False
+
+        hab = self.hby.habs[pre]
+        witers = [messenger(hab, wit, spawn=self.spawn) for wit in hab.kever.wits]
+        try:
+            futures = [witer.send(bytearray(msg)) for witer in witers]
+            for witer in witers:
+                witer.actor_ref.finish()
+            for future in futures:
+                self.wait(future)
+        finally:
+            self.dismiss(*witers)
+
+        if done is not None:
+            done.defer(said)
+        return True
+
+
+class TCPMessenger(TcpClient):
+    """Sends CESR messages to a witness via TCP and parses inbound receipts."""
+
+    Linger = 30.0  # seconds
+
+    def __init__(self, hab, wit, url, **kwa):
+        """
         Parameters:
             hab (Hab): habitat for KEL parsing and db access.
             wit (str): qb64 witness identifier.
             url (str): tcp endpoint URL for the witness.
-            msgs (Deck | None): outbound message queue.
-            sent (Deck | None): sent message queue."""
-        self.hab = hab
-        self.wit = wit
-        self.url = url
-        self.version = self.hab.psr.version
-        self.messageInProgress = False
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.sent = sent if sent is not None else decking.Deck()
-        self.parser = None
-        doers = doers if doers is not None else []
-        doers.extend([doing.doify(self.receiptDo)])
-
-        self.kevery = eventing.Kevery(db=self.hab.db,
-                                      **kwa)
-
-        super(TCPMessenger, self).__init__(doers=doers)
-
-    def receiptDo(self, tymth=None, tock=0.0, **kwa):
-        """Doer loop that sends queued messages over TCP."""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        up = urlparse(self.url)
+            kwa (dict): additional parameters of the Kevery for inbound messages"""
+        up = urlparse(url)
         if up.scheme != Schemes.tcp:
             raise ValueError(f"invalid scheme {up.scheme} for TcpWitnesser")
 
-        client = clienting.Client(host=up.hostname, port=up.port)
-        self.parser = parsing.Parser(ims=client.rxbs,
-                                     framed=True,
-                                     kvy=self.kevery,
-                                     version=self.version)
-
-        clientDoer = clienting.ClientDoer(client=client)
-        self.extend([clientDoer, doing.doify(self.msgDo)])
-
-        while True:
-            while not self.msgs:
-                yield self.tock
-
-            msg = self.msgs.popleft()
-            self.messageInProgress = True
-
-            client.tx(msg)  # send to connected remote
-
-            while client.txbs:
-                yield self.tock
-
-            self.sent.append(msg)
-            self.messageInProgress = False
-            yield self.tock
-
-    def msgDo(self, tymth=None, tock=0.0, **opts):
-        """Doer loop that parses inbound TCP messages into the Kevery."""
-        yield from self.parser.parsator(local=True)  # process messages continuously
-
-    @property
-    def idle(self):
-        """Whether all queued messages have finished sending."""
-        return not self.msgs and not self.messageInProgress
-
-
-class TCPStreamMessenger(doing.DoDoer):
-    """Stream a CESR message to a witness via TCP and parse inbound receipts."""
-
-    def __init__(self, hab, wit, url, msgs=None, sent=None, doers=None, **kwa):
-        """Initialize TCP stream messenger with queues and parser wiring.
-
-        Parameters:
-            hab (Hab): habitat for KEL parsing and db access.
-            wit (str): qb64 witness identifier.
-            url (str): tcp endpoint URL for the witness.
-            msgs (Deck | None): outbound message queue.
-            sent (Deck | None): sent message queue."""
+        super().__init__(host=up.hostname, port=up.port)
         self.hab = hab
         self.wit = wit
-        self.url = url
-        self.version = self.hab.psr.version
-        self.messageInProgress = False
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.sent = sent if sent is not None else decking.Deck()
-        self.parser = None
-        doers = doers if doers is not None else []
-        doers.extend([doing.doify(self.receiptDo)])
+        self.kevery = eventing.Kevery(db=hab.db, **kwa)
+        self.parser = parsing.Parser(framed=True, kvy=self.kevery,
+                                     version=hab.psr.version)
+        self._lingers = False
 
-        self.kevery = eventing.Kevery(db=self.hab.db,
-                                      **kwa)
+    def opened(self):
+        self._received = self.me.received
 
-        super(TCPStreamMessenger, self).__init__(doers=doers)
+    def send(self, msg):
+        """Send msg. Returns list with msg once sent"""
+        super().send(msg)
+        return [msg]
 
-    def receiptDo(self, tymth=None, tock=0.0, **kwa):
-        """Doer loop that sends queued messages over TCP.
+    def received(self, data):
+        """Process data that arrived from witness"""
+        self.parser.feed(data, local=True)
 
-        Pushes the original request to self.sent to signal completion"""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+    def linger(self):
+        """Message to stop once the witness, that may still have to answer, closes
+        the connection because it is idle, or at the latest after .Linger seconds"""
+        self._lingers = True
+        self.later(self.Linger, self.stop)
+        if self.wire is None:
+            self.stop()
 
-        up = urlparse(self.url)
-        if up.scheme != Schemes.tcp:
-            raise ValueError(f"invalid scheme {up.scheme} for TcpWitnesser")
-
-        client = clienting.Client(host=up.hostname, port=up.port)
-        self.parser = parsing.Parser(ims=client.rxbs,
-                                     framed=True,
-                                     kvy=self.kevery,
-                                     version=self.version)
-
-        clientDoer = clienting.ClientDoer(client=client)
-        self.extend([clientDoer, doing.doify(self.msgDo)])
-
-        while True:
-            while not self.msgs:
-                yield self.tock
-
-            msg = self.msgs.popleft()
-            self.messageInProgress = True
-
-            client.tx(msg)  # send to connected remote
-
-            while client.txbs:
-                yield self.tock
-
-            self.sent.append(msg)
-            self.messageInProgress = False
-            yield self.tock
-
-    def msgDo(self, tymth=None, tock=0.0, **opts):
-        """Doer loop that parses inbound TCP messages into the Kevery."""
-        yield from self.parser.parsator(local=True)  # process messages continuously
-
-    @property
-    def idle(self):
-        """Whether all queued messages have finished sending."""
-        return not self.msgs and not self.messageInProgress
+    def cutoff(self, wire):
+        super().cutoff(wire)
+        if self._lingers:
+            self.stop()
 
 
-class HTTPMessenger(doing.DoDoer):
-    """Send CESR messages to a witness over HTTP and capture responses."""
+class TCPStreamMessenger(TCPMessenger):
+    """Sends one CESR stream to a witness via TCP and parses inbound receipts."""
 
-    def __init__(self, hab, wit, url, msgs=None, sent=None, doers=None, auth=None, **kwa):
-        """Initialize HTTP messenger with queues and optional auth.
+    def __init__(self, hab, wit, url, msg=b'', **kwa):
+        super().__init__(hab=hab, wit=wit, url=url, **kwa)
+        self.msg = msg
 
+    def deliver(self):
+        """Send the stream. Returns it once sent"""
+        return self.send(self.msg)[0]
+
+
+class HTTPMessenger(HttpClient):
+    """Sends CESR messages to a recipient over HTTP."""
+
+    def __init__(self, hab, wit, url, auth=None):
+        """
         Parameters:
-            hab (Hab): habitat for KEL parsing and db access.
-            wit (str): qb64 witness identifier.
-            url (str): http/https endpoint URL for the witness.
-            msgs (Deck | None): outbound message queue.
-            sent (Deck | None): response queue.
-            auth (str | None): optional 2FA auth codes for witnesses."""
+            hab (Hab): habitat for request metadata.
+            wit (str): qb64 identifier of recipient.
+            url (str): http or https endpoint URL.
+            auth (str | None): optional authorization header value."""
+        up = urlparse(url)
+        if up.scheme != Schemes.http and up.scheme != Schemes.https:
+            raise ValueError(f"invalid scheme {up.scheme} for HTTPMessenger")
+
+        super().__init__(scheme=up.scheme, hostname=up.hostname, port=up.port)
         self.hab = hab
         self.wit = wit
-        self.pending = 0
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.sent = sent if sent is not None else decking.Deck()
-        self.parser = None
         self.auth = auth
-        doers = doers if doers is not None else []
-        doers.extend([doing.doify(self.msgDo), doing.doify(self.responseDo)])
 
+    def linger(self):
+        """Message to stop. See TCPMessenger.linger"""
+        self.stop()
+
+    def send(self, msg):
+        """Send msg, which may be several KERI messages each with attachments.
+
+        Returns:
+            list: Response to each request it took"""
+        headers = dict()
+        if self.auth is not None:
+            headers["Authorization"] = self.auth
+
+        if sniff(msg) in (Colds.txt, Colds.bny):
+            headers.update({"Content-Type": "application/cesr",
+                            "Content-Length": len(msg),
+                            CESR_DESTINATION_HEADER: self.wit})
+            return [self.request(method="PUT", path="/", headers=headers, body=bytes(msg))]
+
+        return streamCESRRequests(client=self, dest=self.wit, ims=bytearray(msg), headers=headers)
+
+
+class HTTPStreamMessenger(HttpClient):
+    """Sends one CESR stream to a recipient over HTTP."""
+
+    def __init__(self, hab, wit, url, msg=b'', headers=None):
+        """
+        Parameters:
+            hab (Hab): habitat for request metadata.
+            wit (str): qb64 identifier of recipient.
+            url (str): http or https endpoint URL.
+            msg (bytes): CESR stream.
+            headers (dict | None): additional headers."""
         up = urlparse(url)
         if up.scheme != Schemes.http and up.scheme != Schemes.https:
             raise ValueError(f"invalid scheme {up.scheme} for HTTPMessenger")
 
-        self.client = http.clienting.Client(scheme=up.scheme, hostname=up.hostname, port=up.port)
-        clientDoer = http.clienting.ClientDoer(client=self.client)
-
-        doers.extend([clientDoer])
-
-        super(HTTPMessenger, self).__init__(doers=doers, **kwa)
-
-    def msgDo(self, tymth=None, tock=0.0, **kwa):
-        """Doer loop that sends queued messages over HTTP."""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while not self.msgs:
-                yield self.tock
-
-            msg = self.msgs.popleft()
-            headers = dict()
-            if self.auth is not None:
-                headers["Authorization"] = self.auth
-
-            if sniff(msg) in (Colds.txt, Colds.bny):
-                headers.update({"Content-Type": "application/cesr",
-                                "Content-Length": len(msg),
-                                CESR_DESTINATION_HEADER: self.wit})
-                self.client.request(method="PUT", path="/", headers=headers, body=bytes(msg))
-                self.pending += 1
-            else:
-                self.pending += streamCESRRequests(client=self.client, dest=self.wit, ims=msg, headers=headers)
-            while self.client.requests:
-                yield self.tock
-
-            yield self.tock
-
-    def responseDo(self, tymth=None, tock=0.0, **kwa):
-        """Doer loop that processes HTTP responses from the client and adds them into `sent` cues."""
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while self.client.responses:
-                rep = self.client.respond()
-                self.sent.append(rep)
-                self.pending -= 1
-                yield
-            yield
-
-    @property
-    def idle(self):
-        """Whether all queued requests have received responses."""
-        return not self.msgs and self.pending == 0
-
-
-class HTTPStreamMessenger(doing.DoDoer):
-    """Stream a single CESR message via HTTP PUT and capture the response."""
-
-    def __init__(self, hab, wit, url, msg=b'', headers=None, **kwa):
-        """Initialize a single-request HTTP messenger and add the HTTP client Doer to this DoDoer.
-
-        Parameters:
-            hab (Hab): habitat for KEL parsing and db access.
-            wit (str): qb64 witness identifier.
-            url (str): http/https endpoint URL for the witness.
-            msg (bytes): CESR message body to send.
-            headers (dict | None): extra HTTP headers."""
+        super().__init__(scheme=up.scheme, hostname=up.hostname, port=up.port)
         self.hab = hab
         self.wit = wit
-        self.rep = None
-        headers = headers if headers is not None else {}
-
-        up = urlparse(url)
-        if up.scheme != Schemes.http and up.scheme != Schemes.https:
-            raise ValueError(f"invalid scheme {up.scheme} for HTTPMessenger")
-
-        self.client = http.clienting.Client(scheme=up.scheme, hostname=up.hostname, port=up.port)
-        clientDoer = http.clienting.ClientDoer(client=self.client)
-
-        headers = Hict([
+        self.msg = msg
+        self.headers = Hict([
             ("Content-Type", "application/cesr"),
             ("Content-Length", len(msg)),
             (CESR_DESTINATION_HEADER, self.wit),
-        ] + list(headers.items()))
+        ] + list((headers or {}).items()))
+        self.rep = None
 
-        self.client.request(
-            method="PUT",
-            path="/",
-            headers=headers,
-            body=bytes(msg)
-        )
+    def deliver(self):
+        """Send the stream. Returns the Response, also kept in .rep"""
+        self.rep = self.request(method="PUT", path="/", headers=self.headers,
+                                body=bytes(self.msg))
+        return self.rep
 
-        doers = [clientDoer]
 
-        super(HTTPStreamMessenger, self).__init__(doers=doers, **kwa)
-
-    def recur(self, tyme, deeds=None):
-        """Poll for a response and stop once received."""
-        if self.client.responses:
-            self.rep = self.client.respond()
-            self.remove([self.client])
-            return True
-
-        return super(HTTPStreamMessenger, self).recur(tyme, deeds)
+def launch(klas, **kwa):
+    """Returns proxy of new actor of class klas. The default for parameter spawn
+    of the functions below, with which the caller must stop the actor. Within an
+    actor pass its .spawn so that the new actor stops with it."""
+    return klas.start(**kwa).proxy()
 
 
 def mailbox(hab, cid):
@@ -986,7 +631,7 @@ def mailbox(hab, cid):
     return mbx
 
 
-def messenger(hab, pre, auth=None):
+def messenger(hab, pre, auth=None, spawn=launch):
     """ Create a Messenger (tcp or http) based on available endpoints
 
     Parameters:
@@ -997,10 +642,10 @@ def messenger(hab, pre, auth=None):
     Returns:
         Optional (TcpWitnesser, HTTPMessenger): witnesser for ensuring full reciepts"""
     urls = hab.fetchUrls(eid=pre)
-    return messengerFrom(hab, pre, urls, auth)
+    return messengerFrom(hab, pre, urls, auth, spawn=spawn)
 
 
-def messengerFrom(hab, pre, urls, auth=None):
+def messengerFrom(hab, pre, urls, auth=None, spawn=launch):
     """ Create a Witnesser (tcp or http) based on provided endpoints
 
     Parameters:
@@ -1013,17 +658,17 @@ def messengerFrom(hab, pre, urls, auth=None):
         Optional (TcpWitnesser, HTTPMessenger): witnesser for ensuring full reciepts"""
     if Schemes.http in urls or Schemes.https in urls:
         url = urls[Schemes.https] if Schemes.https in urls else urls[Schemes.http]
-        witer = HTTPMessenger(hab=hab, wit=pre, url=url, auth=auth)
+        witer = spawn(HTTPMessenger, hab=hab, wit=pre, url=url, auth=auth)
     elif Schemes.tcp in urls:
         url = urls[Schemes.tcp]
-        witer = TCPMessenger(hab=hab, wit=pre, url=url)
+        witer = spawn(TCPMessenger, hab=hab, wit=pre, url=url)
     else:
         raise ConfigurationError(f"unable to find a valid endpoint for witness {pre}")
 
     return witer
 
 
-def streamMessengerFrom(hab, pre, urls, msg, headers=None):
+def streamMessengerFrom(hab, pre, urls, msg, headers=None, spawn=launch):
     """Create a stream messenger (HTTP or TCP) for a single outbound message.
 
     Parameters:
@@ -1037,36 +682,32 @@ def streamMessengerFrom(hab, pre, urls, msg, headers=None):
         Optional (TcpWitnesser, HTTPMessenger): witnesser for ensuring full reciepts"""
     if Schemes.http in urls or Schemes.https in urls:
         url = urls[Schemes.https] if Schemes.https in urls else urls[Schemes.http]
-        witer = HTTPStreamMessenger(hab=hab, wit=pre, url=url, msg=msg, headers=headers)
+        witer = spawn(HTTPStreamMessenger, hab=hab, wit=pre, url=url, msg=msg, headers=headers)
     elif Schemes.tcp in urls:
         url = urls[Schemes.tcp]
-        witer = TCPStreamMessenger(hab=hab, wit=pre, url=url)
+        witer = spawn(TCPStreamMessenger, hab=hab, wit=pre, url=url, msg=msg)
     else:
         raise ConfigurationError(f"unable to find a valid endpoint for witness {pre}")
 
     return witer
 
 
-def httpClient(hab, wit):
-    """ Create and return a http.client and http.ClientDoer for the witness
+def httpClient(hab, wit, spawn=launch):
+    """ Create and return an HttpClient for the witness
 
     Parameters:
         hab (Habitat): Environment to use to look up witness URLs
         wit (str): qb64 identifier prefix of witness for which to create a client
 
     Returns:
-        Client: Http client for connecting to remote identifier
-        ClientDoer: Doer for client"""
+        HttpClient: proxy of new client for connecting to remote identifier"""
     urls = hab.fetchUrls(eid=wit, scheme=Schemes.https) or hab.fetchUrls(eid=wit, scheme=Schemes.http)
     if not urls:
         raise MissingEntryError(f"unable to query witness {wit}, no http endpoint")
 
     url = urls[Schemes.https] if Schemes.https in urls else urls[Schemes.http]
     up = urlparse(url)
-    client = http.clienting.Client(scheme=up.scheme, hostname=up.hostname, port=up.port, path=up.path)
-    clientDoer = http.clienting.ClientDoer(client=client)
-
-    return client, clientDoer
+    return spawn(HttpClient, scheme=up.scheme, hostname=up.hostname, port=up.port, path=up.path)
 
 
 def schemes(db, eids):

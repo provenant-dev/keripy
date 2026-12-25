@@ -449,17 +449,12 @@ def test_messagize_v1():
 
 
 def _v1parse(msg):
-    """Drive Parser.msgParsator over a single framed v1 message plus attachments
+    """Run Parser.extractMsg over a single framed v1 message plus attachments
     and return the extracted MsgParseDom (with .tsgs, .ssts, .sscs,
     .frcs, ...). Uses the v1 code table so it mimics a genuine keri 1.x parser.
     """
     parser = Parser(version=Vrsn_1_0)
-    gen = parser.msgParsator(ims=bytearray(msg), framed=False, version=Vrsn_1_0)
-    try:
-        while True:
-            next(gen)
-    except StopIteration as ex:
-        return ex.value
+    return parser.extractMsg(ims=bytearray(msg), framed=False, version=Vrsn_1_0)
 
 
 def test_messagize_v1_seqner_ordinals():

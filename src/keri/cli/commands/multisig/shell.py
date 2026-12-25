@@ -4,8 +4,6 @@ import fractions
 import json
 import os
 
-from hio.base import doing
-
 from ...common import Parsery, existingHby
 
 from ....app import Organizer
@@ -22,27 +20,12 @@ parser.add_argument('--static-threshold', '-t', help='Specify this to switch to 
 
 
 def handler(args):
-    """ Command line list handler
+    """ Command line handler for the interactive multisig shell
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(kims, **kwa)]
-
-
-def kims(tymth, tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
-    name = args.name
-    base = args.base
-    bran = args.bran
-    static = args.static
-
-    with existingHby(name=name, base=base, bran=bran) as hby:
-        org = Organizer(hby=hby)
-        contacts = org.list()
-        MultiSigShell(hby, contacts, static).cmdloop()
-        return True
+    with existingHby(name=args.name, base=args.base, bran=args.bran) as hby:
+        contacts = Organizer(hby=hby).list()
+        MultiSigShell(hby, contacts, args.static).cmdloop()
 
 
 DEFAULT_PROMPT = '(kims) '

@@ -6,12 +6,11 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, existingHby
 
-from ....app import HaberyDoer, Notifier
+from ....app import Notifier
 
 
 logger = ogler.getLogger()
@@ -25,73 +24,41 @@ parser.add_argument("--all", help="mark all notifications as read", action="stor
 
 
 def handler(args):
-    """
-    List notifications for an identifier.
+    """ Command line method for marking notifications as read
 
     Parameters:
-        args(Namespace): arguments object from command line
+        args(Namespace): parse args namespace object
+
     """
-
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    rid = args.rid
-    all = args.all
-
-    markDoer = MarkDoer(name=name, base=base, alias=alias, bran=bran, rid=rid, all=all)
-
-    doers = [markDoer]
-    return doers
+    with existingHby(name=args.name, base=args.base, bran=args.bran) as hby:
+        mark(hby, rid=args.rid, all=args.all)
 
 
-class MarkDoer(doing.DoDoer):
-    def __init__(self, name, base, alias, bran, rid, all):
+def mark(hby, rid, all):
+    """ Mark notifications as read
 
-        hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.alias = alias
-        self.hby = hby
-        self.notifier = Notifier(hby=self.hby)
-        self.rid = rid
-        self.all = all
+    Parameters:
+        hby (Habery): whose notifications to mark
+        rid (str|None): qb64 SAID of the notification to mark
+        all (bool): True means mark all, after confirmation
+    """
+    notifier = Notifier(hby=hby)
 
-        doers = [self.hbyDoer, doing.doify(self.markDo)]
+    if all:
+        print()
+        print("This command will mark all notifications as read")
+        print()
+        yn = input("Are you sure you want to continue? [y|N]: ")
 
-        super(MarkDoer, self).__init__(doers=doers)
-
-    def markDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.all:
-            print()
-            print("This command will mark all notifications as read")
-            print()
-            yn = input("Are you sure you want to continue? [y|N]: ")
-
-            if yn not in ("y", "Y"):
-                print("...exiting")
-            else:
-                for n in self.notifier.getNotes():
-                    print(f"marking {n.rid} as read")
-                    self.notifier.mar(rid=n.rid)
-        elif self.rid is not None:
-            print(f"marking {self.rid} as read")
-            self.notifier.mar(rid=self.rid)
+        if yn not in ("y", "Y"):
+            print("...exiting")
         else:
-            print("Must specify one of --rid or --all")
+            for n in notifier.getNotes():
+                print(f"marking {n.rid} as read")
+                notifier.mar(rid=n.rid)
 
-        self.remove([self.hbyDoer,])
-        return
+    elif rid is not None:
+        print(f"marking {rid} as read")
+        notifier.mar(rid=rid)
+    else:
+        print("Must specify one of --rid or --all")

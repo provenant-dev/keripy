@@ -54,7 +54,8 @@ from typing import Union
 
 import lmdb
 from ordered_set import OrderedSet as oset
-from hio.base import filing
+from ..acting import owned
+from ..help import filing
 
 from keri import __version__
 from ..kering import MaxON  # maximum ordinal number for seqence or first seen
@@ -406,9 +407,36 @@ class LMDBer(filing.Filer):
                 False means open database in read/write mode"""
 
         self.env = None
+        self.master = None
+        self._scribe = None
         self._version = None
         self.readonly = True if readonly else False
         super(LMDBer, self).__init__(**kwa)
+
+
+    @property
+    def scribe(self):
+        """Scribe that performs all writes to this database, if any. A database
+        with a .master, such as the keystore of a Habery whose master is its
+        baser, shares the Scribe of its master."""
+        return self.master.scribe if self.master is not None else self._scribe
+
+
+    @scribe.setter
+    def scribe(self, scribe):
+        if self.master is not None:
+            self.master.scribe = scribe
+        else:
+            self._scribe = scribe
+
+
+    def release(self):
+        """Stop the Scribe of this database, if any, and every actor that works
+        with it. After that changes run directly in the calling thread."""
+        if self._scribe is not None:
+            scribe = self._scribe
+            scribe.close()
+            self._scribe = None
 
 
     def reopen(self, readonly=False, **kwa):
@@ -498,6 +526,8 @@ class LMDBer(filing.Filer):
 
         Parameters:
             clear: boolean, True means clear lmdb directory"""
+        self.release()
+
         if self.env:
             try:
                 self.env.close()
@@ -520,6 +550,7 @@ class LMDBer(filing.Filer):
             return version.decode("utf-8") if version is not None else None
 
 
+    @owned
     def setVer(self, val):
         """  Set the version of the database in the __version__ key
 
@@ -534,6 +565,7 @@ class LMDBer(filing.Filer):
 
     # Universal methods for all dbs
 
+    @owned
     def remTop(self, db, top=b''):
         """Deletes all values in branch of db given top key. Top empty deletes
         whole db.
@@ -569,6 +601,7 @@ class LMDBer(filing.Filer):
     delTop = remTop  # alias for backwards compat during refactor
 
 
+    @owned
     def cntTop(self, db, top=b''):
         """Counts all entries in branch of db given by top key.
         When top is empty then counts all entries in whole db.
@@ -649,6 +682,7 @@ class LMDBer(filing.Filer):
             return  # done raises StopIteration
 
     # For subdbs with no duplicate values allowed at each key. (dupsort==False)
+    @owned
     def putVal(self, db, key, val):
         """
         Write serialized bytes val to location key in db
@@ -671,6 +705,7 @@ class LMDBer(filing.Filer):
                                " or wrong DUPFIXED size. ref) lmdb.BadValsizeError")
 
 
+    @owned
     def setVal(self, db, key, val):
         """
         Write serialized bytes val to location key in db
@@ -712,6 +747,7 @@ class LMDBer(filing.Filer):
                                " or wrong DUPFIXED size. ref) lmdb.BadValsizeError")
 
 
+    @owned
     def remVal(self, db, key):
         """Removes value at key in db.
 
@@ -740,6 +776,7 @@ class LMDBer(filing.Filer):
     # ordinal number serialized as 32 hex bytes
 
     # used in OnSuberBase
+    @owned
     def putOnVal(self, db, key,  on=0, val=None, *, sep=b'.'):
         """Write serialized bytes val to location at onkey consisting of
         key + sep + serialized on in db.
@@ -769,6 +806,7 @@ class LMDBer(filing.Filer):
 
 
     # used in OnSuberBase
+    @owned
     def pinOnVal(self, db, key, on=0, val=None,  *, sep=b'.'):
         """Replace value if any at location onkey = key + sep + on with val
         Replaces pre-existing value at onkey if any or different.
@@ -798,6 +836,7 @@ class LMDBer(filing.Filer):
 
 
     # used in OnSuberBase
+    @owned
     def appendOnVal(self, db, key, val, *, sep=b'.'):
         """Appends val in order after last previous onkey = key + sep + on
         as new entry at at new onkey. New on for new onkey is one greater than
@@ -913,6 +952,7 @@ class LMDBer(filing.Filer):
 
 
     # used in OnSuberBase
+    @owned
     def remOn(self, db, key, on=0, *, sep=b'.'):
         """Removes entry if any at onkey = key + sep + on.
         When key is missing or empty or None returns False.
@@ -937,6 +977,7 @@ class LMDBer(filing.Filer):
                 raise KeyError(f"Invalid: {onkey=} for removal from db") from ex
 
 
+    @owned
     def remOnAll(self, db, key=b"", on=0, *, sep=b'.'):
         """Removes entry at each onkey for all on >= on where for each on,
         onkey = key + sep + on
@@ -1100,6 +1141,7 @@ class LMDBer(filing.Filer):
     # size limitation of 511 bytes.
 
 
+    @owned
     def putIoSetVals(self, db, key, vals, *, sep=b'.'):
         """Add each val in vals to insertion ordered set of values all with the
         same apparent effective key for each val that is not already in set of
@@ -1145,6 +1187,7 @@ class LMDBer(filing.Filer):
             return result
 
 
+    @owned
     def pinIoSetVals(self, db, key, vals, *, sep=b'.'):
         """Replace all vals at key with vals as insertion ordered set of
         values all with the same apparent effective key. Does not replace if
@@ -1177,6 +1220,7 @@ class LMDBer(filing.Filer):
             return result
 
 
+    @owned
     def addIoSetVal(self, db, key, val, *, sep=b'.'):
         """Add val to insertion ordered set of values all with the
         same apparent effective key if val not already in set of vals at key.
@@ -1285,6 +1329,7 @@ class LMDBer(filing.Filer):
             return last  # iokey past end of database
 
 
+    @owned
     def remIoSet(self, db, key, *, sep=b'.'):
         """Removes all set values at apparent effective key.
         When key is empty or None or missing returns False.
@@ -1318,6 +1363,7 @@ class LMDBer(filing.Filer):
             return result
 
 
+    @owned
     def remIoSetVal(self, db, key, val=None, *, sep=b'.'):
         """Removes val if any as member of set at key if any.
         When value is None then removes all set members at key
@@ -1583,6 +1629,7 @@ class LMDBer(filing.Filer):
         return self.pinIoSetVals(db=db, key=onKey(key, on, sep=sep), vals=vals, sep=sep)
 
 
+    @owned
     def appendOnIoSetVals(self, db, key, vals, *, sep=b'.'):
         """Appends set vals in order after last previous onkey = key + sep + on
         as new entry at at new onkey. New on for new onkey is one greater than
@@ -1788,6 +1835,7 @@ class LMDBer(filing.Filer):
         return self.remIoSetVal(db, key=onKey(key, on, sep=sep), val=val, sep=sep)
 
 
+    @owned
     def remOnAllIoSet(self, db, key=b"", on=0, *, sep=b'.'):
         """Removes all set members at onkey for all on >= on where for each on,
         onkey = key + sep + on
@@ -1852,6 +1900,7 @@ class LMDBer(filing.Filer):
         return self.cntIoSet(db=db, key=onKey(key, on, sep=sep), ion=ion, sep=sep)
 
 
+    @owned
     def cntOnAllIoSet(self, db, key=b"", *, on=0, sep=b'.'):
         """Counts all entries of each set at each onkey for all on >= on
         where for each on, onkey = key + sep + on.
@@ -2201,6 +2250,7 @@ class LMDBer(filing.Filer):
 
 
     # For subdbs that support duplicates at each key (dupsort==True)
+    @owned
     def putVals(self, db, key, vals):
         """
         Write each entry from list of bytes vals to key in db
@@ -2230,6 +2280,7 @@ class LMDBer(filing.Filer):
             return result
 
 
+    @owned
     def addVal(self, db, key, val):
         """
         Add val bytes as dup to key in db
@@ -2358,6 +2409,7 @@ class LMDBer(filing.Filer):
             return count
 
 
+    @owned
     def delVals(self, db, key, val=b''):
         """
         Deletes all values at key in db if val=b'' else deletes the dup
@@ -2383,6 +2435,7 @@ class LMDBer(filing.Filer):
     # IoDup class IoVals IoItems
     # dupsort==True and prepends and strips io val proem to each value.
     # because dupsort==True values are limited to 511 bytes including proem
+    @owned
     def putIoDupVals(self, db, key, vals):
         """
         Write each entry from list of bytes vals to key in db in insertion order
@@ -2587,6 +2640,7 @@ class LMDBer(filing.Filer):
                                " or wrong DUPFIXED size. ref) lmdb.BadValsizeError")
 
 
+    @owned
     def delIoDupVals(self, db, key):
         """Deletes all values at key in db if key present.
         Returns True If key exists
@@ -2622,6 +2676,7 @@ class LMDBer(filing.Filer):
                                " or wrong DUPFIXED size. ref) lmdb.BadValsizeError")
 
 
+    @owned
     def delIoDupVal(self, db, key, val):
         """Deletes dup io val at key in db. Performs strip search to find match.
         Strips proems and then searches.
@@ -2757,6 +2812,7 @@ class LMDBer(filing.Filer):
     # this is so we do the proem add and strip here not in some higher level class
     # like suber
 
+    @owned
     def putOnIoDupVals(self, db, key, on=0, vals=b'', *, sep=b'.'):
         """Write each entry from list of bytes vals to key made from key + sep + on
         where on is serialized in db in insertion order using IO proem prepended

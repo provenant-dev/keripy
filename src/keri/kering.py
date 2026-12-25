@@ -741,6 +741,15 @@ class EmptyListError(ValidationError):
     """
 
 
+class LocalityError(ValueError):
+    """
+    Error registry event is local but its processor only takes nonlocal ones, or the
+    other way around
+    Usage:
+        raise LocalityError("error message")
+    """
+
+
 class MissingAnchorError(ValidationError):
     """
     Error TEL event missing anchor to validating KEL event

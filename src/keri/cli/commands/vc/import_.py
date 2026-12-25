@@ -6,14 +6,13 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.help import ogler
-from hio.base import doing
+from ....help import ogler
 
-from ...common import setupHby
+from ...common import setupHby, closing
 
-from ....app import HaberyDoer
 from ....core import Parser
 from ....vdr import Tevery, Verifier, Regery
+from ....acting import Sweeper
 
 
 logger = ogler.getLogger()
@@ -31,66 +30,35 @@ parser.add_argument("--said", "-s", help="SAID of the credential to expect.", re
 
 
 def imprt(args):
-    """ Command line list credential registries handler
+    """ Command line handler for importing credentials from a file """
+    hby = setupHby(name=args.name, base=args.base, bran=args.bran)
+    rgy = Regery(hby=hby, name=args.name, base=args.base)
+    with closing(hby, rgy):
+        importFile(hby, rgy, args.file, said=args.said)
 
+
+def importFile(hby, rgy, file, said=None):
+    """ Process the messages in a file
+
+    Parameters:
+        hby (Habery): to import key events into
+        rgy (Regery): to import registry events and credentials into
+        file (str): path of the file
+        said (str|None): qb64 SAID of credential to wait for
     """
+    tvy = Tevery(db=hby.db, reger=rgy.reger)
+    vry = Verifier(hby=hby, reger=rgy.reger)
 
-    ed = ImportDoer(name=args.name,
-                    base=args.base,
-                    bran=args.bran,
-                    file=args.file,
-                    said=args.said)
-    return [ed]
+    with open(file, 'rb') as f:
+        ims = f.read()
 
+    Parser(kvy=hby.kvy, tvy=tvy, vry=vry, local=False).parse(ims=ims)
+    for processor in (tvy, vry, hby.kvy):
+        processor.processEscrows()
 
-class ImportDoer(doing.DoDoer):
+    if said:
+        if rgy.reger.creds.get(keys=said) is None:
+            Sweeper.start(tvy, vry, hby.kvy, db=hby.db)
+            hby.until(lambda: rgy.reger.creds.get(keys=said) is not None)
 
-    def __init__(self, name, base, bran, file, said=None):
-        self.file = file
-        self.said = said
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.tvy = Tevery(db=self.hby.db, reger=self.rgy.reger)
-        self.vry = Verifier(hby=self.hby, reger=self.rgy.reger)
-
-        doers = [doing.doify(self.importDo), HaberyDoer(self.hby)]
-
-        super(ImportDoer, self).__init__(doers=doers)
-
-    def importDo(self, tymth, tock=0.0, **kwa):
-        """ Export credential from store and any related material
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        with open(self.file, 'rb') as f:
-            ims = f.read()
-
-            Parser(kvy=self.hby.kvy, tvy=self.tvy, vry=self.vry, local=False).parse(ims=ims)
-            self.tvy.processEscrows()
-            self.vry.processEscrows()
-            self.hby.kvy.processEscrows()
-
-            if self.said:
-                while self.vry.reger.creds.get(keys=self.said) is None:
-                    self.tvy.processEscrows()
-                    self.vry.processEscrows()
-                    self.hby.kvy.processEscrows()
-                    yield self.tock
-
-                print("Credential successfully imported.")
-
-        self.exit()
-        return True
+        print("Credential successfully imported.")

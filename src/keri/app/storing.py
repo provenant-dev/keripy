@@ -3,8 +3,10 @@
 keri.app.storing module
 """
 
-from hio.base import doing
-from hio.help import decking, ogler
+import threading
+
+from ..acting import Actor, owned
+from ..help import ogler
 from ordered_set import OrderedSet as oset
 
 from .forwarding import Poster
@@ -42,7 +44,7 @@ class Mailboxer(LMDBer):
         Multiple messages can share the same topic but with a different ordinal."""
         self.tpcs = None
         self.msgs = None
-
+        self._fresh = threading.Condition()
         super(Mailboxer, self).__init__(name=name, headDirPath=headDirPath, reopen=reopen, **kwa)
 
     def reopen(self, **kwa):
@@ -56,6 +58,7 @@ class Mailboxer(LMDBer):
 
         return self.env
 
+    @owned
     def delTopic(self, key, on=0):
         """Removes topic index from .tpcs without deleting message from .msgs
 
@@ -64,6 +67,7 @@ class Mailboxer(LMDBer):
                 exists in database so removed. False otherwise (not removed)."""
         return self.tpcs.rem(keys=key, on=on)
 
+    @owned
     def appendToTopic(self, topic, val):
         """Appends val to end of db entries with same topic but with on
         incremented by 1 relative to last preexisting entry at topic.
@@ -97,6 +101,7 @@ class Mailboxer(LMDBer):
         return msgs
 
 
+    @owned
     def storeMsg(self, topic, msg):
         """
         Add exn event to mailbox topic and on that is 1 greater than last msg
@@ -115,7 +120,18 @@ class Mailboxer(LMDBer):
 
         digb = Diger(ser=msg, code=MtrDex.Blake3_256).qb64b
         on = self.tpcs.append(keys=topic, val=digb)
-        return self.msgs.pin(keys=digb, val=msg)
+        result = self.msgs.pin(keys=digb, val=msg)
+        with self._fresh:
+            self._fresh.notify_all()
+        return result
+
+    def rest(self, timeout):
+        """Wait until a message is stored but at most timeout seconds
+
+        Parameters:
+            timeout (float): seconds"""
+        with self._fresh:
+            self._fresh.wait(timeout)
 
 
     def cloneTopicIter(self, topic, fn=0):
@@ -141,112 +157,83 @@ class Mailboxer(LMDBer):
 
 
 
-class Respondant(doing.DoDoer):
+class Respondant(Actor):
     """
-    Respondant processes buffer of response messages from inbound 'exn' messages and
+    Respondant takes response messages from inbound 'exn' messages and
     routes them to the appropriate mailbox.  If destination has witnesses, send response to
     one of the (randomly selected) witnesses.  Otherwise store the response in the recipients
     mailbox locally."""
 
-    def __init__(self, hby, reps=None, cues=None, mbx=None, aids=None, **kwa):
+    def __init__(self, hby, mbx=None, aids=None):
         """
         Creates Respondant that uses local environment to find the destination KEL and stores
         peer to peer messages in mbx, the mailboxer
 
         Parameters:
-            hab (Habitat):  local environment
-            mbx (Mailboxer): storage for local messages"""
-        self.reps = reps if reps is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
-
+            hby (Habery):  local environment
+            mbx (Mailboxer): storage for local messages
+            aids (list|None): prefixes of controllers to receipt. None means any"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.aids = aids
         self.mbx = mbx if mbx is not None else Mailboxer(name=self.hby.name)
-        self.postman = Poster(hby=self.hby, mbx=self.mbx)
+        if self.mbx.scribe is None:
+            self.mbx.master = hby.db
 
-        doers = [self.postman, doing.doify(self.responseDo), doing.doify(self.cueDo)]
-        super(Respondant, self).__init__(doers=doers, **kwa)
+    @property
+    def postman(self):
+        """Proxy of Poster that sends the responses"""
+        return self.child(Poster, hby=self.hby, mbx=self.mbx)
 
-    def responseDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Doifiable Doist compatibile generator method to process response messages from `exn` handlers.
-        If dest is not in local environment, ignore the response (for now).  If dest has witnesses,
-        pick one at random and send the response to that witness for storage in the recipients mailbox
-        on that witness.  Otherwise this is a peer to peer HTTP message and should be stored in a mailbox
-        locally for the recipient.
+    def reply(self, src, dest, rep, topic):
+        """Sends an `exn` message in reply. If the recipient has witnesses, sends it to
+        one of them, otherwise stores it in the local mailbox.
 
-        Usage:
-            add result of doify on this method to doers list"""
+        Parameters:
+            src (str): qb64 of local sender
+            dest (str): qb64 of recipient
+            rep (SerderKERI): exn message
+            topic (str): of the recipient's mailbox"""
+        if dest not in self.hby.kevers:
+            logger.error("unable to reply, dest {} not found".format(dest))
+            return
 
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+        senderHab = self.hby.habs[src]
+        forwardHab = senderHab.mhab if senderHab.mhab else senderHab
 
-        while True:
-            while self.reps:
-                rep = self.reps.popleft()
-                sender = rep["src"]
-                recipient = rep["dest"]
-                exn = rep["rep"]
-                topic = rep["topic"]
+        # sign the exn to get the signature
+        eattach = senderHab.endorse(rep, last=False, framed=True)
+        del eattach[:rep.size]
+        logger.info("Sending exn on %s from %s to %s", topic, src, dest)
+        logger.debug("xn body=\n%s\n", rep.pretty())
+        self.postman.send.defer(dest, topic=topic, serder=rep, hab=forwardHab, attachment=eattach)
 
-                if recipient not in self.hby.kevers:
-                    logger.error("unable to reply, dest {} not found".format(recipient))
-                    continue
+    def cue(self, cue):
+        """Handles a cue of a Kevery, Revery, Tevery or Exchanger that calls for a
+        response to a remote:
 
-                senderHab = self.hby.habs[sender]
-                if senderHab.mhab:
-                    forwardHab = senderHab.mhab
-                else:
-                    forwardHab = senderHab
+            receipt: receipt event for which a local identifier is a witness
+            replay: send messages in response to a query
+            reply: send reply message in response to a query
 
-                # sign the exn to get the signature
-                eattach = senderHab.endorse(exn, last=False, framed=True)
-                del eattach[:exn.size]
-                logger.info("Sending exn on %s from %s to %s", topic, sender, recipient)
-                logger.debug("xn body=\n%s\n", exn.pretty())
-                self.postman.send(recipient, topic=topic, serder=exn, hab=forwardHab, attachment=eattach)
-
-                yield self.tock  # throttle just do one cue at a time
-
-            yield self.tock
-
-    def cueDo(self, tymth=None, tock=0.0, **kwa):
-        """
-         Returns doifiable Doist compatibile generator method (doer dog) to process
-            Kevery and Tevery cues deque
-
-        Usage:
-            add result of doify on this method to doers list"""
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            while not self.cues:
-                yield self.tock
-
-            cue = self.cues.pull() # self.cues.popleft()
-            cueKin = cue["kin"]  # type or kind of cue
-            if cueKin in ("receipt",):  # cue to receipt a received event from other pre
+        Parameters:
+            cue (dict): other kinds are ignored"""
+        match cue["kin"]:
+            case "receipt":  # cue to receipt a received event from other pre
                 serder = cue["serder"]  # Serder of received event for other pre
-                cuedKed = serder.ked
-                cuedPrefixer = Prefixer(qb64=cuedKed["i"])
+                cuedPrefixer = Prefixer(qb64=serder.ked["i"])
 
-                # If respondant configured with list of acceptable AIDs to witness for, check them here
+                # If respondant configured with list of acceptable AIDs to witness for, check it here
                 if self.aids is not None and cuedPrefixer.qb64 not in self.aids:
-                    continue
+                    return
 
                 if cuedPrefixer.qb64 in self.hby.kevers:
                     kever = self.hby.kevers[cuedPrefixer.qb64]
                     owits = oset(kever.wits)
                     if match := owits.intersection(self.hby.prefixes):
-                        pre = match.pop()
-                        hab = self.hby.habByPre(pre)
+                        hab = self.hby.habByPre(match.pop())
                         if hab is None:
-                            continue
+                            return
 
                         raw = hab.receipt(serder, framed=True,
                                           version=serder.pvrsn,
@@ -254,44 +241,28 @@ class Respondant(doing.DoDoer):
                                           gvrsn=serder.pvrsn)
                         rserder = SerderKERI(raw=raw)
                         del raw[:rserder.size]
-                        self.postman.send(serder.pre, topic="receipt", serder=rserder, hab=hab, attachment=raw)
+                        self.postman.send.defer(serder.pre, topic="receipt", serder=rserder,
+                                                hab=hab, attachment=raw)
 
-            elif cueKin in ("replay",):
-                src = cue["src"]
+            case "replay":
                 dest = cue["dest"]
-                msgs = cue["msgs"]
+                hab = self.hby.habByPre(cue["src"])
+                if hab is None or dest not in self.hby.kevers:
+                    return
 
-                hab = self.hby.habByPre(src)
-                if hab is None:
-                    continue
-
-                if dest not in self.hby.kevers:
-                    continue
-
-                for msg in msgs:
+                for msg in cue["msgs"]:
                     raw = bytearray(msg)
                     serder = SerderKERI(raw=raw)
                     del raw[:serder.size]
-                    self.postman.send(dest, topic="replay", serder=serder, hab=hab, attachment=raw)
+                    self.postman.send.defer(dest, topic="replay", serder=serder, hab=hab, attachment=raw)
 
-            elif cueKin in ("reply",):
-                src = cue["src"]
+            case "reply":
                 serder = cue["serder"]
-
                 dest = cue["dest"]
-
-                if dest not in self.hby.kevers:
-                    continue
-
-                hab = self.hby.habByPre(src)
-                if hab is None:
-                    continue
+                hab = self.hby.habByPre(cue["src"])
+                if hab is None or dest not in self.hby.kevers:
+                    return
 
                 atc = hab.endorse(serder, framed=False, gvrsn=serder.pvrsn)
                 del atc[:serder.size]
-                self.postman.send(hab=hab, dest=dest, topic="reply", serder=serder, attachment=atc)
-
-            else:
-                self.cues.push(cue)
-
-            yield self.tock
+                self.postman.send.defer(hab=hab, dest=dest, topic="reply", serder=serder, attachment=atc)

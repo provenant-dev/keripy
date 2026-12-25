@@ -7,8 +7,7 @@ keri.kli.commands.contacts module
 import argparse
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby, Parsery
 
@@ -27,16 +26,13 @@ parser.add_argument('--alias', '-a', help='human readable alias for the contact'
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(replace, **kwa)]
+    replace(args)
 
 
-def replace(tymth, tock=0.0, **opts):
+def replace(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

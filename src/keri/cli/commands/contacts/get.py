@@ -7,8 +7,7 @@ keri.kli.commands.contacts.get module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby
 
@@ -31,16 +30,13 @@ parser.add_argument('--alias', help='contact alias to lookup', required=False, d
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(get, **kwa)]
+    get(args)
 
 
-def get(tymth, tock=0.0, **opts):
+def get(args):
     """ Command line handler for getting a single contact
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

@@ -7,12 +7,10 @@ keri.kli.commands module
 import argparse
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
-from ..common import Parsery, setupHby
+from ..common import Parsery, existingHab
 
-from ...core import SerderKERI
 
 
 logger = ogler.getLogger()
@@ -28,83 +26,41 @@ parser.add_argument("--ends", help="export service end points", action="store_tr
 
 
 def export(args):
-    """ Command line list credential registries handler
-
-    """
-
-    ed = ExportDoer(name=args.name,
-                    alias=args.alias,
-                    base=args.base,
-                    bran=args.bran,
-                    ends=args.ends,
-                    files=args.files,)
-    return [ed]
-
-
-class ExportDoer(doing.DoDoer):
-
-    def __init__(self, name, alias, base, bran, ends, files):
-        self.files = files
-        self.ends = ends
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-
-        doers = [doing.doify(self.exportDo)]
-
-        super(ExportDoer, self).__init__(doers=doers)
-
-    def exportDo(self, tymth, tock=0.0, **kwa):
-        """ Export credential from store and any related material
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        self.output(said=self.hab.pre)
-
-    def output(self, said):
-        self.outputKEL(pre=said)
-
-        if self.ends:
-            self.outputEnds(pre=said)
-
+    """ Command line handler for exporting the KEL of an identifier """
+    with existingHab(name=args.name, alias=args.alias, base=args.base, bran=args.bran) as (_, hab):
+        exportKEL(hab, files=args.files)
+        if args.ends:
+            exportEnds(hab, files=args.files)
         sys.stdout.flush()
 
-    def outputKEL(self, pre):
-        f = None
-        if self.files:
-            f = open(f"{pre}-kel.cesr", "w")
 
-        for msg in self.hby.db.clonePreIter(pre=pre):
-            if f is not None:
+def exportKEL(hab, files):
+    """ Write the KEL of hab to stdout, or to a file
+
+    Parameters:
+        hab (Hab): whose KEL to export
+        files (bool): True means write to file named after the identifier prefix
+    """
+    msgs = hab.db.clonePreIter(pre=hab.pre)
+    if files:
+        with open(f"{hab.pre}-kel.cesr", "w") as f:
+            for msg in msgs:
                 f.write(msg.decode("utf-8"))
-            else:
-                serder = SerderKERI(raw=msg)
-                atc = msg[serder.size:]
-                sys.stdout.write(serder.raw.decode("utf-8"))
-                sys.stdout.write(atc.decode("utf-8"))
+    else:
+        for msg in msgs:
+            sys.stdout.write(msg.decode("utf-8"))
 
-        if f is not None:
-            f.close()
 
-    def outputEnds(self, pre):
-        f = None
-        if self.files:
-            f = open(f"{pre}-ends.cesr", "w")
+def exportEnds(hab, files):
+    """ Write the endpoint records of hab to stdout, or to a file
 
-        msgs = self.hab.replyToOobi(aid=pre, role="controller")
-        if f is not None:
+    Parameters:
+        hab (Hab): whose endpoint records to export
+        files (bool): True means write to file named after the identifier prefix
+    """
+    msgs = hab.replyToOobi(aid=hab.pre, role="controller")
+    if files:
+        with open(f"{hab.pre}-ends.cesr", "w") as f:
             f.write(msgs.decode("utf-8"))
-        else:
-            sys.stdout.write(msgs.decode("utf-8"))
+    else:
+        sys.stdout.write(msgs.decode("utf-8"))

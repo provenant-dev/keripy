@@ -9,6 +9,8 @@ from keri.kering import ConfigurationError
 from keri.cli.commands.vc import list as list_cmd
 from keri.cli.commands.vc import create as create_cmd
 
+from tests.crewing import runCommand
+
 
 class TestEmptySchemaValidation:
     """Empty or blank --schema argument should raise ConfigurationError early,
@@ -28,22 +30,17 @@ class TestEmptySchemaValidation:
             "--schema", "",
         ])
         with pytest.raises(ConfigurationError, match="schema.*must not be empty"):
-            list_cmd.ListDoer(
-                name=args.name,
-                alias="test",
-                base=args.base,
-                bran=args.bran,
-                schema=args.schema,
-            )
+            runCommand(args)
 
     def test_create_empty_schema_raises(self):
         """Passing --schema '' to kli vc create should raise ConfigurationError."""
+        args = create_cmd.parser.parse_args([
+            "--name", "test",
+            "--alias", "test",
+            "--registry-name", "test",
+            "--schema", "",
+            "--recipient", "test",
+            "--data", '{"d": "test"}',
+        ])
         with pytest.raises(ConfigurationError, match="schema.*must not be empty"):
-            create_cmd.CredentialIssuer(
-                name="test",
-                alias="test",
-                base="",
-                bran=None,
-                schema="",
-                data={"d": "test"},
-            )
+            runCommand(args)

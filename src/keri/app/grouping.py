@@ -6,8 +6,8 @@ keri.app.grouping module
 module for enveloping and forwarding KERI message
 """
 
-from hio.base import doing
-from hio.help import ogler
+from ..acting import Actor, owned
+from ..help import ogler
 
 from ..kering import ValidationError, Version, Versionage, Vrsn_1_0, Vrsn_2_0, Kinds, Ilks
 from ..core import (Number, Diger, Saider,
@@ -17,53 +17,60 @@ from ..core import (Number, Diger, Saider,
 from ..peer import Exchanger, specialExchange, cloneMessage
 from ..peer.exchanging import serializeParsedSubstream
 
-from .delegating import Anchorer
+from .delegating import Anchorer, delegated
 from .agenting import Receiptor, WitnessInquisitor
 
 logger = ogler.getLogger()
 
 
-class Counselor(doing.DoDoer):
+class Counselor(Actor):
     """
     Multisig event handling coordinator for group multisig events including delegation events.
     Handles escrows for partially signed multisig events, delegation events, and witness receipts.
 
-    Doers:
-        - swain (Anchorer): handles delegation anchoring
-        - witq (WitnessInquisitor): queries witnesses for receipts
-        - witDoer (Receiptor): sends witness receipts
-        - escrowDo: processes escrows of group multisig identifiers waiting to be completed.
-    """
+    Use .counsel to start and counseled() to test for completion."""
 
-    def __init__(self, hby, swain=None, proxy=None, version=None, kind=None, **kwa):
+    Period = 0.5  # seconds between processing escrows
+
+    def __init__(self, hby, swain=None, proxy=None, version=None, kind=None):
         """
-        Initialize Counselor.
-
         Parameters:
-            hby (Habery): database environment for local Habs
-            swain (Anchorer): optional Anchorer for delegation anchoring
-            proxy (Hab): optional proxy Hab to use for delegation anchoring if not using local Hab
-            version (Versionage | None): optional explicit protocol version for
-                delegation queries and the default Anchorer.
-            kind (str | None): optional explicit serialization kind for
-                delegation queries and the default Anchorer.
-        """
-
+            hby (Habery): Database and keystore environment
+            swain (ActorProxy|None): of Anchorer to use. None means start one
+            proxy (Hab): Optional identifier for querying a delegator
+            version (Versionage|None): protocol version of messages created
+            kind (str|None): serialization kind of messages created"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.version = version
         self.kind = kind if kind is not None else Kinds.json
-        self.swain = swain if swain is not None else Anchorer(hby=self.hby,
-                                                              version=self.version,
-                                                              kind=self.kind)
+        self._swain = swain
         self.proxy = proxy
-        self.witDoer = Receiptor(hby=self.hby)
-        self.witq = WitnessInquisitor(hby=hby)
+        self._receipted = set()  # (pre, sn) of events with witness receipts
+        self._getting = set()  # (pre, sn) of events whose receipts are asked for
 
-        doers = [self.swain, self.witq, self.witDoer, doing.doify(self.escrowDo)]
+    @property
+    def swain(self):
+        """Proxy of Anchorer that gets the delegator's approval"""
+        if self._swain is not None:
+            return self._swain
+        return self.child(Anchorer, hby=self.hby, version=self.version, kind=self.kind)
 
-        super(Counselor, self).__init__(doers=doers, **kwa)
+    @property
+    def witq(self):
+        """Proxy of WitnessInquisitor that asks for a delegator's approval"""
+        return self.child(WitnessInquisitor, hby=self.hby)
 
-    def start(self, ghab, prefixer, number, diger):
+    @property
+    def receiptor(self):
+        """Proxy of Receiptor that gets the receipts"""
+        return self.child(Receiptor, hby=self.hby)
+
+    def opened(self):
+        self.swain  # goes on with any delegation from before a restart
+        self.sweep()
+
+    def counsel(self, ghab, prefixer, number, diger):
         """ Begin processing of escrowed group multisig identifier
 
         Escrow identifier for multisigs, witness receipts and delegation anchor
@@ -87,50 +94,27 @@ class Counselor(doing.DoDoer):
         return self.hby.db.gpse.add(keys=(prefixer.qb64,), val=(number, diger))
 
     def complete(self, prefixer, number, diger=None):
-        """ Check for completed multsig protocol for the specific event
-
-        Parameters:
-            prefixer (Prefixer): qb64 identifier prefix of event to check
-            number (Number): sequence number of event to check
-            diger (Diger): optional digest of event to verify
+        """ Check for completed multsig protocol for the specific event. See
+        counseled()
 
         Returns:
-            bool: True when the multisig protocol has completed for the event
-            """
-        cdiger = self.hby.db.cgms.get(keys=(prefixer.qb64, number.qb64))
-        if not cdiger:
-            return False
-        else:
-            if diger and (cdiger.qb64 != diger.qb64):
-                raise ValidationError(f"invalid multisig protocol escrowed event {cdiger.qb64}-{diger.qb64}")
+            bool: True means multisig protocol completed for event"""
+        return counseled(self.hby, prefixer, number, diger)
 
-        return True
+    def receipted(self, pre, sn):
+        """Message from Receiptor that event at sn of pre has its receipts"""
+        self._receipted.add((pre, sn))
+        self.sweep()
 
-    def escrowDo(self, tymth, tock=1.0, **kwa):
-        """ Process escrows of group multisig identifiers waiting to be completed.
+    def gotten(self, pre, sn):
+        """Message from Receiptor that it asked a witness for receipts of event at
+        sn of pre"""
+        self._getting.discard((pre, sn))
 
-        Steps involve:
-           1. Sending local event with sig to other participants
-           2. Waiting for signature threshold to be met.
-           3. If elected and delegated identifier, send complete event to delegator
-           4. If delegated, wait for delegator's anchored seal
-           5. If elected, send event to witnesses and collect receipts.
-           6. Otherwise, wait for fully receipted event
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value.  Default to 1.0 to slow down processing
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.processEscrows()
-            yield 0.5
+    def sweep(self):
+        """Process escrows, again every half second"""
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
     def processEscrows(self):
         """Process group multisig event escrows."""
@@ -166,15 +150,15 @@ class Counselor(doing.DoDoer):
                     # We are a delegated identifier, must wait for delegator approval for dip and drt
                     if witered:  # We are elected to perform delegation and witnessing messaging
                         logger.info("AID %s...%s: We are the witnesser, sending %s to delegator", pre[:4], pre[-4:], pre)
-                        self.swain.delegation(pre=pre, sn=number.sn)
+                        self.swain.delegation.defer(pre=pre, sn=number.sn)
                     else:
                         anchor = dict(i=pre, s=number.snh, d=diger.qb64)
                         kwa = dict(version=self.version, gvrsn=self.version, kind=self.kind) if self.version is not None else {}
                         if self.proxy:
-                            self.witq.query(hab=self.proxy, pre=kever.delpre, anchor=anchor,
+                            self.witq.query.defer(hab=self.proxy, pre=kever.delpre, anchor=anchor,
                                             **kwa)
                         else:
-                            self.witq.query(src=ghab.mhab.pre, pre=kever.delpre, anchor=anchor,
+                            self.witq.query.defer(src=ghab.mhab.pre, pre=kever.delpre, anchor=anchor,
                                             **kwa)
 
                     logger.info("AID %s...%s: Waiting for delegation approval...", pre[:4], pre[-4:])
@@ -184,7 +168,7 @@ class Counselor(doing.DoDoer):
                         logger.info(
                             "AID %s...%s: We are the fully signed witnesser %s, sending to witnesses",
                             pre[:4], pre[-4:], number.sn)
-                        self.witDoer.msgs.append(dict(pre=pre, sn=number.sn))
+                        self.receiptor.receipt.defer(pre, number.sn, done=self.me.receipted)
 
                     # Move to escrow waiting for witness receipts
                     logger.info("AID %s...%s: Waiting for fully signed witness receipts for %s",
@@ -206,7 +190,7 @@ class Counselor(doing.DoDoer):
             witer = ghab.mhab.kever.verfers[0].qb64 == keys[0]  # We are elected to perform delegation and witnessing
 
             if witer:  # We are elected witnesser, We've already done out part in Boatswain, we are done.
-                if self.swain.complete(prefixer=kever.prefixer, number=Number(num=kever.sn, code=NumDex.Huge)):
+                if delegated(self.hby, prefixer=kever.prefixer, number=Number(num=kever.sn, code=NumDex.Huge)):
                     self.hby.db.gdee.rem(keys=(pre,))
                     logger.info("AID %s...%s: Delegation approval for %s received.", pre[:4], pre[-4:], pre)
 
@@ -244,17 +228,35 @@ class Counselor(doing.DoDoer):
             witer = ghab.mhab.kever.verfers[0].qb64 == keys[0]
             if len(wigers) == len(kever.wits):  # We have all of them, this event is finished
                 if witer and len(kever.wits) > 0:
-                    witnessed = False
-                    for cue in self.witDoer.cues:
-                        if cue["pre"] == ghab.pre and cue["sn"] == number.sn:
-                            witnessed = True
-                    if not witnessed:
+                    if (ghab.pre, number.sn) not in self._receipted:
                         continue
                 logger.info("AID %s...%s: Witness receipts complete, %s confirmed.", pre[:4], pre[-4:], pre)
                 self.hby.db.gpwe.rem(keys=(pre,))
                 self.hby.db.cgms.put(keys=(pre, number.qb64), val=diger)
             elif not witer:
-                self.witDoer.gets.append(dict(pre=pre, sn=number.sn))
+                if (pre, number.sn) not in self._getting:
+                    self._getting.add((pre, number.sn))
+                    self.receiptor.get.defer(pre, number.sn, done=self.me.gotten)
+
+
+def counseled(hby, prefixer, number, diger=None):
+    """ Check for completed multsig protocol for the specific event. Only reads
+    the database, so usable as test for Habery.until
+
+    Parameters:
+        hby (Habery): of the local group member
+        prefixer (Prefixer): qb64 identifier prefix of event to check
+        number (Number): sequence number of event to check
+        diger (Diger): optional digest of event to verify
+
+    Returns:
+        bool: True means multisig protocol completed for event"""
+    cdiger = hby.db.cgms.get(keys=(prefixer.qb64, number.qb64))
+    if not cdiger:
+        return False
+    if diger and (cdiger.qb64 != diger.qb64):
+        raise ValidationError(f"invalid multisig protocol escrowed event {cdiger.qb64}-{diger.qb64}")
+    return True
 
 
 class MultisigNotificationHandler:
@@ -967,6 +969,12 @@ class Multiplexor:
 
         return esaid, sender, route, exnSaid
 
+    @property
+    def scribe(self):
+        """Scribe that performs the writes, if any"""
+        return getattr(self.hby.db, "scribe", None)
+
+    @owned
     def add(self, serder, nests=None):
         """Process a /multisig exn by associating it with its wrapped event payload.
 

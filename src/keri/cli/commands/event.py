@@ -7,8 +7,7 @@ keri.kli.commands module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
 from ..common import Parsery, existingHby, aliasInput
 
@@ -33,16 +32,13 @@ parser.add_argument('--seal', help='Print an anchorable seal of the event in que
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(event, **kwa)]
+    event(args)
 
 
-def event(tymth, tock=0.0, **opts):
+def event(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

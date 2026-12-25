@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass
 
 import pytest
 
-from hio.help import ogler
+from keri.help import ogler
 
 
 from keri.kering import (ValidationError, ExtractionError, ShortageError,
@@ -3981,7 +3981,7 @@ def test_parse_generic_group():
 
 
 def test_group_parsator():
-    """Test groupParsator with mix v1 v2"""
+    """Test extractGroup with mix v1 v2"""
 
     logger.setLevel("ERROR")
 
@@ -4425,26 +4425,16 @@ def test_group_parsator():
         version = Vrsn_1_0
 
 
-        parsator = parser.groupParsator(ims=msgs,
-                                        framed=framed,
-                                        piped=piped,
-                                        kvy=kvy,
-                                        tvy=tvy,
-                                        exc=exc,
-                                        rvy=rvy,
-                                        vry=vry,
-                                        local=local,
-                                        version=version)
-
-        while True:
-            try:
-                next(parsator)
-            except StopIteration:
-                break
-            except (ValidationError, Exception) as ex:  # non Extraction Error
-                # Non extraction errors happen after successfully extracted from stream
-                # so we don't flush rest of stream just resume
-                continue
+        parser.extractGroup(ims=msgs,
+                            framed=framed,
+                            piped=piped,
+                            kvy=kvy,
+                            tvy=tvy,
+                            exc=exc,
+                            rvy=rvy,
+                            vry=vry,
+                            local=local,
+                            version=version)
 
 
         assert msgs == bytearray(b'')  # emptied
@@ -5103,7 +5093,7 @@ if __name__ == "__main__":
 
 @dataclass
 class _FakeExts:
-    """Minimal stand-in for what msgParsator returns; asdict() is all the caller needs."""
+    """Minimal stand-in for what extractMsg returns; asdict() is all the caller needs."""
     said: str = "EFakeFakeFake"
 
 
@@ -5111,7 +5101,7 @@ class _StubbedParser(Parser):
     """A Parser whose extraction always succeeds, so a test can reach msgProcess directly.
 
     Stubbing the extraction rather than building a stream keeps this test about the one thing
-    it is pinning: what onceParsator does with an exception that msgProcess raises.
+    it is pinning: what parseOne does with an exception that msgProcess raises.
     """
 
     def __init__(self, *pa, raises=None, **kwa):
@@ -5119,9 +5109,8 @@ class _StubbedParser(Parser):
         self.raises = raises
         self.processed = 0
 
-    def msgParsator(self, **kwa):
+    def extractMsg(self, **kwa):
         return _FakeExts()
-        yield  # never reached; makes this a generator, as the caller requires
 
     def msgProcess(self, **kwa):
         self.processed += 1
@@ -5133,7 +5122,7 @@ class _StubbedParser(Parser):
 def test_a_base_exception_during_processing_is_not_swallowed():
     """A BaseException raised while processing must propagate, not report success.
 
-    ``onceParsator`` used to set ``result = True`` and ``break`` inside a ``finally``. The
+    ``parseOne`` used to set ``result = True`` and ``break`` inside a ``finally``. The
     ``except`` above it already catches ``Exception``, so the success path and the
     ordinary-error path both reached those two statements anyway; what the ``finally`` added
     was swallowing everything the ``except`` does *not* catch. A ``KeyboardInterrupt``,
@@ -5469,9 +5458,8 @@ class _FailingExtractParser(Parser):
         super().__init__(*pa, **kwa)
         self.raises = raises
 
-    def msgParsator(self, **kwa):
+    def extractMsg(self, **kwa):
         raise self.raises
-        yield  # never reached; makes this a generator, as the caller requires
 
 
 def test_parse_one_bare_shift_policy():

@@ -6,13 +6,11 @@ keri.kli.commands module
 """
 import argparse
 
-from hio import help
-from hio.base import doing
+from ... import help
 
-from ..common import Parsery, setupHby
+from ..common import Parsery, existingHby
 
 from ...kering import Vrsn_1_0
-from ...app import HaberyDoer
 from ...core import Parser
 
 
@@ -25,50 +23,20 @@ parser.add_argument("--file", help="File of streamed CESR events to import", req
 
 
 def export(args):
-    """ Command line list credential registries handler
+    """ Command line handler for importing a KEL from a file """
+    with existingHby(name=args.name, base=args.base, bran=args.bran) as hby:
+        importFile(hby, args.file)
 
+
+def importFile(hby, file):
+    """ Process the key event messages in a file
+
+    Parameters:
+        hby (Habery): to import into
+        file (str): path of the file
     """
+    with open(file, 'rb') as f:
+        ims = f.read()
 
-    ed = ImportDoer(name=args.name,
-                    base=args.base,
-                    bran=args.bran,
-                    file=args.file)
-    return [ed]
-
-
-class ImportDoer(doing.DoDoer):
-
-    def __init__(self, name, base, bran, file):
-        self.file = file
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
-
-        doers = [doing.doify(self.exportDo), HaberyDoer(self.hby)]
-
-        super(ImportDoer, self).__init__(doers=doers)
-
-    def exportDo(self, tymth, tock=0.0, **kwa):
-        """ Export credential from store and any related material
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        with open(self.file, 'rb') as f:
-            ims = f.read()
-            Parser(kvy=self.hby.kvy, rvy=self.hby.rvy, local=False,
-                   version=Vrsn_1_0).parse(ims=ims)
-            self.hby.kvy.processEscrows()
-
-        self.exit()
-        return True
+    Parser(kvy=hby.kvy, rvy=hby.rvy, local=False, version=Vrsn_1_0).parse(ims=ims)
+    hby.kvy.processEscrows()

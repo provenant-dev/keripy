@@ -6,16 +6,15 @@ keri.kli.commands module
 import argparse
 from dataclasses import dataclass
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
-from ..common import Parsery, config, setupHby, parseVersion
+from ..common import Parsery, config, setupHby, parseVersion, closing, delivered
 
-from ...app import (HaberyDoer, WitnessReceiptor, Receiptor,
-                    MailboxDirector, Configer, Anchorer, Poster)
+from ...app import WitnessReceiptor, Receiptor, MailboxDirector, Configer, Anchorer, Poster
 
 from ...core import Number, NumDex
 from ...kering import Kinds, Version, Versionage
+from ...app.delegating import delegated
 
 
 logger = ogler.getLogger()
@@ -84,21 +83,9 @@ def handler(args):
         args(Namespace): arguments object from command line
     """
 
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    config_dir = args.config
-    endpoint = args.endpoint
-    proxy = args.proxy
-
-    kwa = mergeArgsWithFile(args).__dict__
-
-    icpDoer = InceptDoer(name=name, base=base, alias=alias, bran=bran, endpoint=endpoint, proxy=proxy,
-                         cnfg=config_dir, **kwa)
-
-    doers = [icpDoer]
-    return doers
+    inceptIdentifier(name=args.name, base=args.base, alias=args.alias, bran=args.bran,
+                     endpoint=args.endpoint, proxy=args.proxy, cnfg=args.config,
+                     **mergeArgsWithFile(args).__dict__)
 
 
 def emptyOptions():
@@ -151,89 +138,51 @@ def mergeArgsWithFile(args):
     return incept_opts
 
 
-class InceptDoer(doing.DoDoer):
-    """ DoDoer for creating a new identifier prefix and Hab with an alias.
+def inceptIdentifier(name, base, alias, bran, endpoint, proxy=None, cnfg=None, **inits):
+    """ Create an identifier and wait for witness receipts, or in case of a delegated
+    identifier for the approval of the delegator
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): for the identifier
+        bran (str): passcode of the keystore
+        endpoint (bool): True means use the receipts endpoint of witnesses
+        proxy (str|None): alias of local identifier that talks to the delegator
+        cnfg (str|None): directory override for configuration data
+        inits: other arguments of Habery.makeHab
     """
+    version = inits.get("version")
+    kind = inits.get("kind", Kinds.json)
+    cf = Configer(name=name, base="", headDirPath=cnfg, temp=False, reopen=True, clear=False)
 
-    def __init__(self, name, base, alias, bran, endpoint, proxy=None, cnfg=None, **kwa):
+    with closing(setupHby(name=name, base=base, bran=bran, cf=cf, version=version)) as hby:
+        proxyHab = hby.habByName(proxy) if proxy is not None else None
+        swain = Anchorer.start(hby=hby, proxy=proxyHab, version=version, kind=kind).proxy()
+        postman = Poster.start(hby=hby, version=version, kind=kind).proxy()
+        kwa = dict(version=version, gvrsn=version, kind=kind) if version is not None else {}
+        MailboxDirector.start(hby=hby, topics=['/receipt', "/replay", "/reply"], **kwa)
 
-        cf = None
-        if config is not None:
-            cf = Configer(name=name,
-                          base="",
-                          headDirPath=cnfg,
-                          temp=False,
-                          reopen=True,
-                          clear=False)
-        self.endpoint = endpoint
-        self.version = kwa.get("version")
-        self.hby = setupHby(name=name, base=base, bran=bran, cf=cf, version=self.version)
-        self.proxy = self.hby.habByName(proxy) if proxy is not None else None
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.swain = Anchorer(hby=self.hby, proxy=self.proxy, version=self.version,
-                              kind=kwa.get("kind", Kinds.json))
-        self.postman = Poster(hby=self.hby, version=self.version,
-                              kind=kwa.get("kind", Kinds.json))
-        if self.version is not None:
-            self.mbx = MailboxDirector(hby=self.hby, topics=['/receipt', "/replay", "/reply"],
-                                       version=self.version, gvrsn=self.version,
-                                       kind=kwa.get("kind", Kinds.json))
-        else:
-            self.mbx = MailboxDirector(hby=self.hby, topics=['/receipt', "/replay", "/reply"])
-        doers = [self.hbyDoer, self.postman, self.mbx, self.swain, doing.doify(self.inceptDo)]
-
-        self.inits = kwa
-        self.alias = alias
-        super(InceptDoer, self).__init__(doers=doers)
-
-    def inceptDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.makeHab(name=self.alias, **self.inits)
-        witDoer = WitnessReceiptor(hby=self.hby)
-        receiptor = Receiptor(hby=self.hby)
-        self.extend([witDoer, receiptor])
+        hab = hby.makeHab(name=alias, **inits)
 
         if hab.kever.delpre:
-            self.swain.delegation(pre=hab.pre, sn=0, version=self.version)
+            swain.delegation(pre=hab.pre, sn=0, version=version).get()
             print("Waiting for delegation approval...")
-            while not self.swain.complete(hab.kever.prefixer, Number(num=hab.kever.sn, code=NumDex.Huge)):
-                yield self.tock
+            number = Number(num=hab.kever.sn, code=NumDex.Huge)
+            hby.until(lambda: delegated(hby, hab.kever.prefixer, number))
 
         elif hab.kever.wits:
             print("Waiting for witness receipts...")
-            if self.endpoint:
-                yield from receiptor.receipt(hab.pre, sn=0)
+            if endpoint:
+                Receiptor.start(hby=hby).proxy().receipt(hab.pre, sn=0).get()
             else:
-                witDoer.msgs.append(dict(pre=hab.pre))
-                while not witDoer.cues:
-                    _ = yield self.tock
+                WitnessReceiptor.start(hby=hby).proxy().receipt(hab.pre).get()
 
         if hab.kever.delpre:
-            if self.proxy is not None:
-                sender = self.proxy
-            else:
-                sender = hab
-            yield from self.postman.sendEventToDelegator(hab=hab, sender=sender, fn=hab.kever.sn)
+            sender = proxyHab if proxyHab is not None else hab
+            delivered(postman.sendEventToDelegator(hab=hab, sender=sender, fn=hab.kever.sn))
 
         print(f'Prefix  {hab.pre}')
         for idx, verfer in enumerate(hab.kever.verfers):
             print(f'\tPublic key {idx + 1}:  {verfer.qb64}')
         print()
-
-        toRemove = [self.hbyDoer, witDoer, self.mbx, self.swain, self.postman, receiptor]
-        self.remove(toRemove)
-
-        return

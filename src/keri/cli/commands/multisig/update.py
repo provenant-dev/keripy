@@ -4,16 +4,15 @@ keri.kli.commands module
 
 """
 import argparse
-import time
 
-from hio.base import doing
-from hio.help import decking, ogler
+import pykka
 
-from ...common import Parsery, setupHby, printIdentifier
+from ....help import ogler
+
+from ...common import Parsery, printIdentifier, existingHab
 
 from ....kering import ConfigurationError
-from ....app import (GroupHab, WitnessInquisitor,
-                     MailboxDirector, HaberyDoer, messenger)
+from ....app import GroupHab, WitnessInquisitor, MailboxDirector, messenger
 
 
 logger = ogler.getLogger()
@@ -32,107 +31,62 @@ parser.add_argument('--said', help="Said of the event expected on witness", defa
 
 
 def update(args):
-    name = args.name
-
-    qryDoer = UpdateDoer(name=name, alias=args.alias, base=args.base, bran=args.bran, wit=args.witness, sn=args.sn,
-                         said=args.said)
-    return [qryDoer]
+    """ Command line handler for updating a group identifier from a witness """
+    updateGroup(name=args.name, alias=args.alias, base=args.base, bran=args.bran,
+                wit=args.witness, sn=args.sn, said=args.said)
 
 
-class UpdateDoer(doing.DoDoer):
+def updateGroup(name, alias, base, bran, wit, sn, said):
+    """ Get the KEL of a group identifier from a witness, provided that its key state there
+    is as requested
 
-    def __init__(self, name, alias, base, bran, wit, sn, said, **kwa):
-        doers = []
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        hab = self.hby.habByName(alias)
-
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the group identifier
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        wit (str): qb64 identifier prefix of the witness
+        sn (int): requested sequence number
+        said (str): qb64 SAID of the requested event
+    """
+    with existingHab(name=name, alias=alias, base=base, bran=bran) as (hby, hab):
         if not isinstance(hab, GroupHab):
             raise ConfigurationError("only group habs can be updated from witnesses.")
 
-        self.hab = hab
+        MailboxDirector.start(hby=hby, topics=["/replay", "/receipt", "/reply"])
+        witq = WitnessInquisitor.start(hby=hby).proxy()
 
-        self.wit = wit
-        self.sn = sn
-        self.said = said
-        self.cues = decking.Deck()
+        keys = (hab.pre, wit)
 
-        self.mbd = MailboxDirector(hby=self.hby, topics=["/replay", "/receipt", "/reply"])
-        self.witq = WitnessInquisitor(hby=self.hby)
-        doers.extend([self.hbyDoer, self.mbd, self.witq])
-
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.updateDo)])
-        super(UpdateDoer, self).__init__(doers=doers, **kwa)
-
-    def updateDo(self, tymth, tock=0.0, **opts):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-        Usage:
-            add result of doify on this method to doers list
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        keys = (self.hab.pre, self.wit)
-
+        print(f"Querying witness {wit}")
         # Check for Key State from this Witness and remove if exists
-        print(f"Querying witness {self.wit}")
-        saider = self.hab.db.knas.get(keys)
+        saider = hab.db.knas.get(keys)
         if saider is not None:
-            self.hab.db.knas.rem(keys)
-            self.hab.db.ksns.rem((saider.qb64,))
-            self.hab.db.ksns.rem((saider.qb64,))
+            hab.db.knas.rem(keys)
+            hab.db.ksns.rem((saider.qb64,))
 
-        witer = messenger(self.hab, self.wit)
-        self.extend([witer])
+        witer = messenger(hab, wit)
+        try:
+            msg = hab.query(pre=hab.pre, src=wit, route="ksn")
+            witer.send(bytearray(msg)).get()
+        finally:
+            witer.linger.defer()
 
-        msg = self.hab.query(pre=self.hab.pre, src=self.wit, route="ksn")
-        witer.msgs.append(bytearray(msg))
-
-        while not witer.idle:
-            yield self.tock
-
-        self.remove([witer])
-
-        start = time.perf_counter()
-        while True:
-            if (saider := self.hab.db.knas.get(keys)) is not None:
-                break
-
-            end = time.perf_counter()
-            if end - start > 10:
-                print("No response received from witness, exiting.")
-                self.remove(self.toRemove)
-
-                return
-
-            yield self.tock
+        try:
+            saider = hby.until(lambda: hab.db.knas.get(keys), timeout=10.0)
+        except pykka.Timeout:
+            print("No response received from witness, exiting.")
+            return
 
         print("")
-
-        witstate = self.hab.db.ksns.get((saider.qb64,))
-        if int(witstate.s, 16) != self.sn and witstate.d != self.said:
+        witstate = hab.db.ksns.get((saider.qb64,))
+        if int(witstate.s, 16) != sn and witstate.d != said:
             print(f"Witness state ({witstate.s}, {witstate.d}) does not match requested state.")
-            self.remove(self.toRemove)
-
             return
 
         print("Witness at requested state, updating now...")
-        self.witq.query(src=self.hab.pre, pre=self.hab.pre, r="logs")
-
-        while True:
-            yield self.tock
-            kever = self.hab.kever
-            if kever.serder.said == self.said:
-                break
+        witq.query.defer(src=hab.pre, pre=hab.pre, r="logs")
+        hby.until(lambda: hab.kever.serder.said == said)
 
         print("")
-        printIdentifier(self.hby, self.hab.pre)
-
-        self.remove(self.toRemove)
-
-        return
+        printIdentifier(hby, hab.pre)

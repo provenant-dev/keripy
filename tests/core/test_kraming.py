@@ -8,13 +8,13 @@ processMsg on Kevery.
 import pytest
 from datetime import timedelta
 
-from hio.base import doing
 
 
 from keri.kering import (KramConfigurationError, MissingAuthAttachmentError,
                          MissingSenderKeyStateError, ValidationError,
                          Protocols, Kinds, Ilks, Vrsn_1_0, Vrsn_2_0, versify)
 
+from tests.crewing import crewing
 from keri.core import (Kramer, SerderKERI, Kevery, Pruner, Salter,
                        Parser, Seqner, Saider, Prefixer, Diger,
                        Dater, Noncer, Number, Verser, Labeler, Texter,
@@ -5030,7 +5030,7 @@ def test_pruning_messages_single_key(fakeHelpingClock):
         assert senderHab.pre in cross.kevers
 
         # Create Kramer with config
-        with openCF(name="kram", base="test") as cf:
+        with openCF(name="kram", base="test") as cf, crewing() as crew:
             cf.put(KRAM_INTEGRATION_CONFIG)
             kramer = Kramer(db=receiverHby.db, cf=cf)
             assert kramer.enabled
@@ -5038,15 +5038,7 @@ def test_pruning_messages_single_key(fakeHelpingClock):
             # Create Kevery
             kvy = Kevery(db=receiverHby.db, lax=False, local=False, kramer=kramer)
 
-            # Setup Doist with PruneDoer
-            tock = 1
-            limit = 1.0
-
-            # Create PruneDoer
-            pruneDoer = Pruner(kramer, tock)
-
-            doist = doing.Doist(tock=tock, limit=limit)
-            deeds = doist.enter(doers=[pruneDoer])
+            pruner = crew.start(Pruner, kramer=kramer, tock=1.0)
 
             # Step 1: Accept a fresh message
             earlyStamp = helping.nowIso8601()
@@ -5073,8 +5065,8 @@ def test_pruning_messages_single_key(fakeHelpingClock):
             kwa["serder"] = earlyMsg
             kvy.processMsg(kwa)
 
-            # Run the doist to process pruning (though it shouldn't prune anything yet)
-            doist.recur(deeds=deeds)
+            # Prune (though it shouldn't prune anything yet)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Cache must exist
             earlyCache = receiverHby.db.kramMSGC.get(keys=(senderHab.pre, earlyMsg.said))
@@ -5121,8 +5113,8 @@ def test_pruning_messages_single_key(fakeHelpingClock):
             clock.advance(seconds=4)
             assert helping.nowIso8601() == "2021-01-01T00:00:05.000000+00:00"
 
-            # Run doist
-            doist.recur(deeds=deeds)
+            # Prune
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Both entries must still exist because both messages are still within their respective pruning windows.
             earlyCache = receiverHby.db.kramMSGC.get(keys=(senderHab.pre, earlyMsg.said))
@@ -5139,8 +5131,8 @@ def test_pruning_messages_single_key(fakeHelpingClock):
             clock.advance(seconds=1.1)
             assert helping.nowIso8601() == "2021-01-01T00:00:06.100000+00:00"
 
-            # Recur to trigger pruning of the 1st message
-            doist.recur(deeds=deeds)
+            # Prune, to remove of the 1st message
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # First message must now be pruned
             assert receiverHby.db.kramMSGC.get(keys=(senderHab.pre, earlyMsg.said)) is None
@@ -5152,14 +5144,12 @@ def test_pruning_messages_single_key(fakeHelpingClock):
             clock.advance(seconds=1)
             assert helping.nowIso8601() == "2021-01-01T00:00:07.100000+00:00"
 
-            # Run doist
-            doist.recur(deeds=deeds)
+            # Prune
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Second message must now be pruned
             assert receiverHby.db.kramMSGC.get(keys=(senderHab.pre, laterMsg.said)) is None
 
-            # Close doist
-            doist.exit()
 
         """Done Test"""
 
@@ -5205,22 +5195,13 @@ def test_pruning_messages_multi_key(fakeHelpingClock):
         assert senderHab.pre in crossKvy.kevers
 
         # Create Kevery with kramer
-        with openCF(name="mkKram", base="test") as cf:
+        with openCF(name="mkKram", base="test") as cf, crewing() as crew:
             cf.put(KRAM_INTEGRATION_CONFIG)
             kramer = Kramer(db=receiverHby.db, cf=cf)
             kvy = Kevery(db=receiverHby.db, lax=False, local=False,
                                   kramer=kramer)
 
-            # Setup Doist with PruneDoer
-            tock = 1
-            limit = 1
-
-            # Create PruneDoer
-            pruneDoer = Pruner(kramer, tock)
-
-            # Create Doist
-            doist = doing.Doist(tock=tock, limit=limit, real=True)
-            deeds = doist.enter(doers=[pruneDoer])
+            pruner = crew.start(Pruner, kramer=kramer, tock=1.0)
 
             stamp = helping.nowIso8601()
             prefixer = Prefixer(qb64=senderHab.pre)
@@ -5297,8 +5278,8 @@ def test_pruning_messages_multi_key(fakeHelpingClock):
             kwa["serder"] = msg
             kvy.processMsg(kwa)
 
-            # Run the doist to process pruning (it shouldn't prune anything yet)
-            doist.recur(deeds=deeds)
+            # Prune (it shouldn't prune anything yet)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Assert msgc cache created for partial sigs
             cache = receiverHby.db.kramMSGC.get(keys=(senderHab.pre, msg.said))
@@ -5340,7 +5321,7 @@ def test_pruning_messages_multi_key(fakeHelpingClock):
             clock.advance(seconds=delta)
             assert helping.nowIso8601() == "2021-01-01T00:01:01.100000+00:00"
 
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Assert cache and partials got cleaned up
             assert receiverHby.db.kramMSGC.get(keys=(senderHab.pre, msg.said)) is None
@@ -5493,7 +5474,7 @@ def test_pruning_messages_multi_key(fakeHelpingClock):
             delta = pml + d + 0.1    # .1s outside the pruning window
 
             clock.advance(seconds=delta)
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Non auth attachments got cleaned up
             assert receiverHby.db.kramTRQS.get(keys=partialKey) == []
@@ -5639,7 +5620,7 @@ def test_pruning_exchanges(fakeHelpingClock):
         assert senderHab.pre in cross.kevers
 
         # Create Kramer with config
-        with openCF(name="kram", base="test") as cf:
+        with openCF(name="kram", base="test") as cf, crewing() as crew:
             cf.put(KRAM_INTEGRATION_CONFIG)
             kramer = Kramer(db=receiverHby.db, cf=cf)
             assert kramer.enabled
@@ -5647,15 +5628,7 @@ def test_pruning_exchanges(fakeHelpingClock):
             # Create Kevery
             kvy = Kevery(db=receiverHby.db, lax=False, local=False, kramer=kramer)
 
-            # Setup Doist with PruneDoer
-            tock = 1
-            limit = 1.0
-
-            # Create PruneDoer
-            pruneDoer = Pruner(kramer,tock)
-
-            doist = doing.Doist(tock=tock, limit=limit)
-            deeds = doist.enter(doers=[pruneDoer])
+            pruner = crew.start(Pruner, kramer=kramer, tock=1.0)
 
             stamp = helping.nowIso8601()
             prefixer = Prefixer(qb64=senderHab.pre)
@@ -5714,7 +5687,7 @@ def test_pruning_exchanges(fakeHelpingClock):
             assert firstCache.mdt == firstCache.xdt
 
             # Run pruner, shouldn't prune anything
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # cache is still here
             assert firstCache is not None
@@ -5755,7 +5728,7 @@ def test_pruning_exchanges(fakeHelpingClock):
             clock.advance(seconds=delta)
             assert helping.nowIso8601() == "2021-01-01T00:05:01.000000+00:00"
 
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             # Xip and First Cache is pruned
             assert receiverHby.db.kramTMSC.get(keys=(senderHab.pre, xip.said, exn.said)) is None
@@ -5787,16 +5760,13 @@ def test_pruning_exchanges_cleans_transactional_partial_multisig(fakeHelpingCloc
         Parser(version=V2).parse(ims=bytearray(mkIcp), kvy=crossKvy)
         assert mkHab.pre in crossKvy.kevers
 
-        with openCF(name="kram", base="test") as cf:
+        with openCF(name="kram", base="test") as cf, crewing() as crew:
             cf.put(KRAM_INTEGRATION_CONFIG)
             kramer = Kramer(db=receiverHby.db, cf=cf)
             kvy = Kevery(db=receiverHby.db, lax=False, local=False,
                          kramer=kramer)
 
-            tock = 1.0
-            pruneDoer = Pruner(kramer, tock)
-            doist = doing.Doist(tock=tock, limit=1.0, real=True)
-            deeds = doist.enter(doers=[pruneDoer])
+            pruner = crew.start(Pruner, kramer=kramer, tock=1.0)
 
             stamp = helping.nowIso8601()
             mkPrefixer = Prefixer(qb64=mkHab.pre)
@@ -5833,20 +5803,18 @@ def test_pruning_exchanges_cleans_transactional_partial_multisig(fakeHelpingCloc
             assert len(receiverHby.db.kramPMKS.get(keys=partialKey)) == 1
             assert receiverHby.db.kramPMSK.get(keys=partialKey) is not None
 
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
             assert receiverHby.db.kramTMSC.get(keys=tmscKey) is not None
 
             pxl_sec = cache.pxl / 1000
             clock.advance(seconds=pxl_sec + 1)
 
-            doist.recur(deeds=deeds)
+            crew.get(pruner.prune())  # reply comes after one full pass
 
             assert receiverHby.db.kramTMSC.get(keys=tmscKey) is None
             assert receiverHby.db.kramPMKM.get(keys=partialKey) is None
             assert receiverHby.db.kramPMKS.get(keys=partialKey) == []
             assert receiverHby.db.kramPMSK.get(keys=partialKey) is None
-
-            doist.exit()
 
 
 def test_assk_timeliness_boundaries_and_future_reject(fakeHelpingClock):

@@ -5,8 +5,7 @@ keri.kli.common.passcode.remove module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import Parsery, existingHby
 
@@ -24,16 +23,13 @@ def handler(args):
     """ Command line passcode remove handler
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(remove, **kwa)]
+    remove(args)
 
 
-def remove(tymth, tock=0.0, **opts):
+def remove(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

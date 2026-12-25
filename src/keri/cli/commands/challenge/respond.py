@@ -5,11 +5,10 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
+from ...common import (Parsery, setupHby, aliasInput, parseVersion, closing, contactPrefix,
+                       delivered)
 
-from ...common import Parsery, setupHby, aliasInput, parseVersion
-
-from ....app import Poster, Organizer, GroupHab, HaberyDoer
+from ....app import Poster, GroupHab
 from ....core import exchange
 from ....kering import Version, Kinds
 
@@ -28,91 +27,48 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def respond(args):
+    """ Command line handler for responding to a challenge
+
+    Parameters:
+        args(Namespace): parsed command line arguments
+
     """
-    Performs a rotation of the identifier of the environment represented by the provided name parameter
-
-        args (parseargs):  Command line argument
-
-    """
-    name = args.name
-    alias = args.alias
-    base = args.base
-    bran = args.bran
-    recp = args.recipient
-
     if args.words.startswith("@"):
-        f = open(args.words[1:], "r")
-        words = f.read()
+        with open(args.words[1:], "r") as f:
+            words = f.read()
     else:
         words = args.words
 
-    words = words.split(" ")
-    if not isinstance(words, list):
-        raise ValueError("words must be an array of words")
-
-    ixnDoer = RespondDoer(name=name, base=base, alias=alias, bran=bran, words=words, recp=recp,
-                          version=args.version)
-
-    return [ixnDoer]
+    sendResponse(name=args.name, base=args.base, alias=args.alias, bran=args.bran,
+                 words=words.split(" "), recp=args.recipient, version=args.version)
 
 
-class RespondDoer(doing.DoDoer):
+def sendResponse(name, base, bran, alias, words: list, recp: str, version=None):
+    """ Send signed challenge words to the identifier that gave them
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        alias (str|None): of the local identifier that responds. None means ask
+        words (list): of the challenge
+        recp (str): contact alias of the recipient
+        version (Versionage|None): protocol version of messages
     """
-    DoDoer that launches Doers needed to create an interaction event and publication of the event
-    to all appropriate witnesses
-    """
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
 
-    def __init__(self, name, base, bran, alias, words: list, recp: str, version=None):
-        """
-        Returns DoDoer with all registered Doers needed to perform interaction event.
+        if alias is None:
+            alias = aliasInput(hby)
 
-        Parameters:
-            name is human readable str of identifier
-            proto is tcp or http method for communicating with Witness
-            data is list of dicts of committed data such as seals
-       """
-
-        self.alias = alias
-        self.words = words
-        self.recp = recp
-        self.version = version
-
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.postman = Poster(hby=self.hby, version=version, kind=Kinds.json)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.org = Organizer(hby=self.hby)
-        doers = [self.hbyDoer, self.postman, doing.doify(self.respondDo)]
-
-        super(RespondDoer, self).__init__(doers=doers)
-
-    def respondDo(self, tymth, tock=0.0, **opts):
-        """
-        Returns:
-            doifiable Doist compatible generator method
-        Usage:
-            add result of doify on this method to doers list
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.alias is None:
-            self.alias = aliasInput(self.hby)
-
-        hab = self.hby.habByName(name=self.alias)
+        hab = hby.habByName(name=alias)
         if hab is None:
-            raise ValueError(f"invalid alias {self.alias}")
+            raise ValueError(f"invalid alias {alias}")
 
-        recp = self.org.findExact("alias", self.recp)
-        if len(recp) == 0:
-            raise ValueError(f"no contact found with alias {self.recp!r}")
-        if len(recp) > 1:
-            raise ValueError(f"multiple contacts match alias {self.recp!r}, use prefix instead")
+        dest = contactPrefix(hby, recp, known=False)
 
-        recp = recp[0]['id']
-
-        pvrsn = self.version if self.version is not None else Version
-        payload = dict(i=hab.pre, words=self.words)
+        pvrsn = version if version is not None else Version
+        payload = dict(i=hab.pre, words=words)
         exn = exchange(route="/challenge/response", attributes=payload,
                        sender=hab.pre, pvrsn=pvrsn,
                        gvrsn=pvrsn, kind=Kinds.json)
@@ -121,11 +77,5 @@ class RespondDoer(doing.DoDoer):
         del ims[:exn.size]
 
         senderHab = hab.mhab if isinstance(hab, GroupHab) else hab
-        self.postman.send(src=senderHab.pre, dest=recp, topic="challenge", serder=exn, attachment=ims)
-        while not self.postman.cues:
-            yield self.tock
-
-        toRemove = [self.hbyDoer, self.postman]
-        self.remove(toRemove)
-
-        return
+        delivered(postman.send(src=senderHab.pre, dest=dest, topic="challenge", serder=exn,
+                               attachment=ims))

@@ -5,4 +5,4 @@ keri.kli.commands.vc.schema module
 
 """
 
-from .import_ import ImportDoer
+from .import_ import importSchema

@@ -4,26 +4,33 @@ tests.app.indirecting module
 
 """
 import json
-import platform
-import time
+import ssl
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from urllib.request import urlopen
 
 import falcon
 from falcon import testing
-import hio
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from cryptography.x509.oid import NameOID
 import pytest
 
-from hio.core import http
-from hio.base import doing
-from hio.help import decking
 
+from keri.help import Deck
 from keri.kering import Schemes, Vrsn_1_0, Vrsn_2_0, Kinds, Ilks, Roles
 from keri.core import SerderKERI, Salter, Kevery, Parser
-from keri.db import basing
-from keri.app import (MailboxIterable, QryRpyMailboxIterable,
+from keri.app import (MailboxDirector, MailboxIterable, QryRpyMailboxIterable,
                       QueryEnd, Mailboxer, Receiptor,
-                      setupWitness, createHttpServer, openHab, openHby,
+                      openHab, openHby,
                       ReceiptEnd, CESR_CONTENT_TYPE, CESR_DESTINATION_HEADER)
 from keri.app.httping import CESR_ATTACHMENT_HEADER
+from keri.recording import EndpointRecord
+
+from tests.crewing import Recorder, crewing
 
 
 
@@ -120,7 +127,7 @@ def test_qrymailbox_iter():
         qry = hab.query(pre=hab.pre, src=hab.pre, route="/mbx", version=Vrsn_1_0, kind=Kinds.json)
         srdr = SerderKERI(raw=qry)
 
-        cues = decking.Deck()
+        cues = Deck()
         mbx = Mailboxer(temp=True)
         mb = QryRpyMailboxIterable(mbx=mbx, cues=cues, said=srdr.said, retry=1000)
 
@@ -203,7 +210,7 @@ def test_qrymailbox_iter_v2():
         assert cache.mdt == srdr.stamp
         assert cache.d == 1000
 
-        cues = decking.Deck()
+        cues = Deck()
         mbx = Mailboxer(temp=True)
         mb = QryRpyMailboxIterable(mbx=mbx, cues=cues, said=srdr.said, retry=1000)
 
@@ -248,69 +255,27 @@ def test_qrymailbox_iter_v2():
 
 def test_wit_query_ends(seeder, witnessPorter):
     with openHby(name="wes", salt=Salter(raw=b'wess-the-witness').qb64) as wesHby, \
-            openHby(name="pal", salt=Salter(raw=b'0123456789abcdef').qb64) as palHby:
+            openHby(name="pal", salt=Salter(raw=b'0123456789abcdef').qb64) as palHby, \
+            crewing() as crew:
         witnessPorts, witnessUrls = witnessPorter("wes")
-        wesDoers = setupWitness(alias="wes", hby=wesHby,
-                                tcpPort=witnessPorts["wes"]["tcp"],
-                                httpPort=witnessPorts["wes"]["http"])
-        # Pull the reger out of the Doers so the reger is reused and does not trigger an LMDB error on reuse
-        wesReger = next(doer.baser for doer in wesDoers if isinstance(doer, basing.BaserDoer))
-        witDoer = Receiptor(hby=palHby)
-
-        wesHab = wesHby.habByName(name="wes")
+        witness = crew.witness(alias="wes", hby=wesHby,
+                               tcpPort=witnessPorts["wes"]["tcp"],
+                               httpPort=witnessPorts["wes"]["http"])
+        wesHab = witness.hab
         seeder.seedWitEnds(palHby.db, witHabs=[wesHab],
                            protocols=[Schemes.http], witnessUrls=witnessUrls)
 
+        # reuse the witness's reger, opening it twice is an LMDB error
         app = falcon.App()
-        query_endpoint = QueryEnd(wesHab, reger=wesReger)
-        app.add_route("/query", query_endpoint)
-
+        app.add_route("/query", QueryEnd(wesHab, reger=witness.reger))
         wesClient = testing.TestClient(app)
 
-        opts = dict(
-            wesHab=wesHab,
-            palHby=palHby,
-            witDoer=witDoer,
-            wesClient=wesClient
-        )
-        testDo = QueryTestDoer(**opts)
-        doers = wesDoers + [witDoer, testDo]
-
-        limit = 1.0
-        tock = 0.03125
-        doist = doing.Doist(tock=tock, limit=limit, doers=doers)
-        doist.enter()
-
-        while not testDo.done:
-            doist.recur()
-            time.sleep(doist.tock)
-
-        assert doist.limit == limit
-
-        doist.exit()
-
-
-class QueryTestDoer(doing.Doer):
-    def __init__(self, **opts):
-        self.options = opts
-        super(QueryTestDoer, self).__init__(**opts)
-
-    def recur(self, tyme=0.0, deeds=None, **kwa):
-        wesHab = self.options["wesHab"]
-        palHby = self.options["palHby"]
-        witDoer = self.options["witDoer"]
-        wesClient = self.options["wesClient"]
-
         palHab = palHby.makeHab(name="pal", wits=[wesHab.pre], transferable=True)
-
         assert palHab.pre == "ECF_sIdpuhOhnEw9zV6cq6ZWLKGJbjH052_xiJT7Uh6z"
 
-        witDoer.msgs.append(dict(pre=palHab.pre))
-        while not witDoer.cues:
-            yield self.tock
-
+        receiptor = crew.start(Receiptor, hby=palHby)
+        crew.get(receiptor.receipt(palHab.pre))
         msg = next(wesHab.db.clonePreIter(pre=palHab.pre, version=palHab.kever.serder.pvrsn))
-
 
         # Test valid KEL query with 'pre'
         res = wesClient.simulate_get("/query", params={"typ": "kel", "pre": palHab.pre})
@@ -357,35 +322,47 @@ class QueryTestDoer(doing.Doer):
         assert res.headers['Content-Type'] == "application/json"
         assert "unkown query type" in res.text
 
-        return True
+
+@pytest.fixture
+def tlsPaths(tmp_path):
+    """Key and self signed certificate for 127.0.0.1"""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.now(timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+            .sign(key, hashes.SHA256()))
+    keypath, certpath = tmp_path / "key.pem", tmp_path / "cert.pem"
+    keypath.write_bytes(key.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+    certpath.write_bytes(cert.public_bytes(Encoding.PEM))
+    return dict(keypath=str(keypath), certpath=str(certpath), cafilepath=str(certpath))
 
 
-class MockServerTls:
-    def __init__(self,  certify, keypath, certpath, cafilepath, port):
-        pass
+@pytest.mark.parametrize("secure", [False, True])
+def test_createHttpServer(secure, tlsPaths, unused_tcp_port):
+    """Given key, certificate and CA paths it serves TLS, otherwise plain HTTP"""
+    recorder = Recorder(reply={"/hi": b"hello"})
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE  # self signed
+    urls = {scheme: f"{scheme}://127.0.0.1:{unused_tcp_port}/hi" for scheme in ("http", "https")}
 
+    def ask(url):
+        with urlopen(url, timeout=2, context=context if url.startswith("https") else None) as rep:
+            return rep.read()
 
-class MockHttpServer:
-    def __init__(self, host, port, app, servant=None):
-        self.servant = servant
+    with crewing() as crew, ThreadPoolExecutor(max_workers=1) as pool:
+        crew.http(recorder.app, unused_tcp_port, **(tlsPaths if secure else {}))
 
+        asking = pool.submit(ask, urls["https" if secure else "http"])
+        crew.wait(asking.done, what="answer")
+        assert asking.result() == b"hello"
 
-def test_createHttpServer(monkeypatch):
-    host = "0.0.0.0"
-    if platform.system() == "Windows":
-        host = "127.0.0.1"
-    port = 5632
-    app = falcon.App()
-    server = createHttpServer(host, port, app)
-    assert isinstance(server, http.Server)
-
-    monkeypatch.setattr(hio.core.tcp, 'ServerTls', MockServerTls)
-    monkeypatch.setattr(hio.core.http, 'Server', MockHttpServer)
-
-    server = createHttpServer(host, port, app, keypath='keypath', certpath='certpath', cafilepath='cafilepath')
-
-    assert isinstance(server, MockHttpServer)
-    assert isinstance(server.servant, MockServerTls)
+        asking = pool.submit(ask, urls["http" if secure else "https"])  # the wrong one
+        crew.wait(asking.done, what="refusal")
+        with pytest.raises(OSError):
+            asking.result()
 
 
 def test_receipt_end_returns_bytes_for_v1_receipt():
@@ -493,3 +470,20 @@ if __name__ == "__main__":
     test_mailbox_iter()
     test_qrymailbox_iter()
     test_wit_query_ends()
+
+
+def test_witness_that_is_the_mailbox_too_is_polled_once(monkeypatch):
+    with openHby(name="ctl", temp=True) as hby:
+        wit, other = "witness", "mailbox"
+        hab = SimpleNamespace(pre="controller", db=hby.db, kever=SimpleNamespace(wits=[wit]))
+        director = MailboxDirector(hby=hby, topics=["/receipt"])
+        polled = []
+        monkeypatch.setattr(director, "spawn", lambda klas, **kwa: polled.append(kwa["witness"]))
+        for eid in (wit, other):
+            hby.db.ends.pin(keys=(hab.pre, Roles.mailbox, eid), val=EndpointRecord(allowed=True))
+
+        director.addPollers(hab)
+        assert sorted(polled) == [other, wit]
+
+        director.addPoller(hab, witness=wit)
+        assert len(polled) == 2

@@ -6,7 +6,7 @@ Test bare message
 routes:
 
 """
-from hio.help import ogler
+from keri.help import ogler
 
 from keri.kering import Roles, Vrsn_1_0, Kinds
 

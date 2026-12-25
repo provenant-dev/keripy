@@ -6,14 +6,12 @@ keri.kli.commands module
 import argparse
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, delivered, existingHby
 
 from ....kering import Ilks, Vrsn_1_0
-from ....app import (HaberyDoer, Poster, multisigRotateExn,
-                     multisigInceptExn, multisigInteractExn)
+from ....app import Poster, multisigRotateExn, multisigInceptExn, multisigInteractExn
 
 from ....core import SerderKERI
 
@@ -31,97 +29,63 @@ parser.add_argument('--aeid', help='qualified base64 of non-transferable identif
 
 def handler(args):
     """
-    Send the /multisig/rot EXN notification message to other members of a multisig group about the last event in the KEL
+    Notify the other participants of the last event of a group identifier
+
     Parameters:
         args(Namespace): arguments object from command line
     """
-
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-
-    noticeDoer = NoticeDoer(name=name, base=base, alias=alias, bran=bran)
-
-    doers = [noticeDoer]
-    return doers
+    notice(name=args.name, base=args.base, alias=args.alias, bran=args.bran)
 
 
-class NoticeDoer(doing.DoDoer):
-    """ DoDoer Sending EXN notices to other participants.
+def notice(name, base, alias, bran):
+    """ Send the last event of a group identifier to the other participants
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the group identifier
+        bran (str): passcode of the keystore
     """
+    with existingHby(name=name, base=base, bran=bran) as hby:
+        postman = Poster.start(hby=hby).proxy()
 
-    def __init__(self, name, base, alias, bran):
+        hab = hby.habByName(name=alias)
+        if not hab.group:
+            return
 
-        hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.alias = alias
-        self.hby = hby
+        (smids, rmids) = hab.members()
+        serder = hab.kever.serder
+        # Match attachment genus to the event body so v1 group members can parse
+        msg = hab.msgOwnEvent(sn=hab.kever.sn, framed=True, gvrsn=serder.pvrsn)
+        eserder = SerderKERI(raw=msg)
+        atc = bytearray(msg)
+        del atc[:eserder.size]
+        ilk = serder.ked['t']
 
-        self.postman = Poster(hby=self.hby)
-        doers = [self.hbyDoer, self.postman, doing.doify(self.noticeDo)]
+        others = list(oset(smids + (rmids or [])))
+        others.remove(hab.mhab.pre)
 
-        super(NoticeDoer, self).__init__(doers=doers)
+        if ilk in (Ilks.rot,):
+            print(f"Sending rot event to {len(others)} participants.")
+            exn, ims = multisigRotateExn(ghab=hab, smids=smids, rmids=rmids, rot=msg,
+                                         version=Vrsn_1_0)
+        elif ilk in (Ilks.icp,):
+            print(f"Sending icp event to {len(others)} participants.")
+            exn, ims = multisigInceptExn(hab=hab.mhab, smids=smids, rmids=rmids, icp=msg,
+                                         version=Vrsn_1_0)
+        elif ilk in (Ilks.ixn,):
+            print(f"Sending ixn event to {len(others)} participants.")
+            exn, ims = multisigInteractExn(ghab=hab, aids=smids, ixn=msg,
+                                           version=Vrsn_1_0)
+        else:
+            raise ValueError(f"unsupport event type={ilk}")
 
-    def noticeDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+        sendings = []
+        for recpt in others:
+            sendings.append(postman.send(src=hab.mhab.pre, dest=recpt, topic="multisig",
+                                         serder=eserder, attachment=atc))
+            sendings.append(postman.send(src=hab.mhab.pre, dest=recpt, topic="multisig",
+                                         serder=exn, attachment=ims))
+        delivered(*sendings)
 
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.habByName(name=self.alias)
-
-        if hab.group:
-            (smids, rmids) = hab.members()
-            serder = hab.kever.serder
-            msg = hab.msgOwnEvent(sn=hab.kever.sn, framed=True,
-                                  gvrsn=serder.pvrsn)
-            eserder = SerderKERI(raw=msg)
-            atc = bytearray(msg)
-            del atc[:eserder.size]
-
-            ilk = serder.ked['t']
-            others = list(oset(smids + (rmids or [])))  # list(rec.smids)
-            others.remove(hab.mhab.pre)
-
-            if ilk in (Ilks.rot,):
-                print(f"Sending rot event to {len(others)} participants.")
-                exn, ims = multisigRotateExn(ghab=hab, smids=smids, rmids=rmids, rot=msg,
-                                             version=Vrsn_1_0)
-            elif ilk in (Ilks.icp,):
-                print(f"Sending icp event to {len(others)} participants.")
-                exn, ims = multisigInceptExn(hab=hab.mhab, smids=smids, rmids=rmids, icp=msg,
-                                             version=Vrsn_1_0)
-            elif ilk in (Ilks.ixn,):
-                print(f"Sending ixn event to {len(others)} participants.")
-                exn, ims = multisigInteractExn(ghab=hab, aids=smids, ixn=msg,
-                                               version=Vrsn_1_0)
-            else:
-                raise ValueError(f"unsupport event type={ilk}")
-
-            for recpt in others:
-                self.postman.send(src=hab.mhab.pre, dest=recpt, topic="multisig",
-                                  serder=eserder, attachment=atc)
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recpt,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=ims)
-
-            while len(self.postman.cues) != (2 * len(others)):
-                yield self.tock
-
-            print(f"Notice for event #{serder.sn} ({serder.ked['t']}) sent.")
-            toRemove = [self.hbyDoer, self.postman]
-            self.remove(toRemove)
-
-        return
+        print(f"Notice for event #{serder.sn} ({serder.ked['t']}) sent.")

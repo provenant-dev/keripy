@@ -6,8 +6,7 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
 from ..common import Parsery, existingHby, aliasInput
 
@@ -24,16 +23,13 @@ parser.add_argument('--alias', '-a', help='human readable alias for the new iden
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(status, **kwa)]
+    status(args)
 
 
-def status(tymth, tock=0.0, **opts):
+def status(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

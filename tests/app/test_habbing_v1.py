@@ -8,7 +8,6 @@ import pytest
 import os
 import uuid
 
-from hio.base import doing
 
 from keri.kering import (ConfigurationError, MissingEntryError,
                          Vrsn_1_0, Kinds, Roles, Schemes)
@@ -19,11 +18,11 @@ from keri.core import (Kevery, Salter, Seqner, Number,
                        Diger, Dater, Parser, SerderKERI,
                        Tiers, MtrDex, NumDex)
 
-from keri.app import (Configer, ConfigerDoer, Habery,
-                      Hab, HaberyDoer, Keeper, KeeperDoer,
+from keri.app import (Configer, Habery,
+                      Hab, Keeper,
                       openHab, openHby, Algos)
 
-from keri.db import Baser, BaserDoer
+from keri.db import Baser
 
 TEST_VERSION = Vrsn_1_0
 

@@ -8,9 +8,9 @@ import tempfile
 
 import pytest
 
-from hio.base import doing
-from keri.app import Configer, ConfigerDoer, openCF
+from keri.app import Configer, openCF
 from keri.core import dumps, loads
+
 
 def test_configer():
     """
@@ -276,127 +276,62 @@ def test_configer():
     """Done Test"""
 
 
-def test_configer_doer():
+def test_configer_lifecycle():
     """
-    Test ConfigerDoer
+    Configer opens, closes and clears, which upstream ConfigerDoer did on enter and exit
     """
     cfr0 = Configer(name='test0', temp=True, reopen=False)
-    assert cfr0.opened == False
-    assert cfr0.path == None
-    assert cfr0.file == None
-
-    cfrDoer0 = ConfigerDoer(configer=cfr0)
-    assert cfrDoer0.configer == cfr0
-    assert cfrDoer0.configer.opened == False
-
     cfr1 = Configer(name='test1', temp=True, reopen=False)
-    assert cfr1.opened == False
-    assert cfr1.path == None
-    assert cfr0.file == None
+    for cfr in (cfr0, cfr1):
+        assert cfr.opened == False
+        assert cfr.path == None
+        assert cfr.file == None
 
-    cfrDoer1 = ConfigerDoer(configer=cfr1)
-    assert cfrDoer1.configer == cfr1
-    assert cfrDoer1.configer.opened == False
+    for _ in range(2):  # what was closed and cleared can be opened again
+        for cfr in (cfr0, cfr1):
+            cfr.reopen()
+            assert cfr.opened
+            assert os.path.join('_test', 'keri', 'cf', 'main') in cfr.path
 
-    limit = 0.25
-    tock = 0.03125
-    doist = doing.Doist(limit=limit, tock=tock)
+        # closing one leaves the other open
+        cfr0.close(clear=True)
+        assert cfr0.opened == False
+        assert cfr1.opened == True
 
-    doers = [cfrDoer0, cfrDoer1]
-
-    doist.doers = doers
-    doist.enter()
-    assert len(doist.deeds) == 2
-    assert [val[1] for val in doist.deeds] == [0.0, 0.0]  #  retymes
-    for doer in doers:
-        assert doer.configer.opened
-        assert os.path.join('_test', 'keri', 'cf', 'main') in doer.configer.path
-
-    doist.recur()
-    assert doist.tyme == 0.03125  # on next cycle
-    assert len(doist.deeds) == 2
-    for doer in doers:
-        assert doer.configer.opened == True
-
-    for dog, retyme, index in doist.deeds:
-        dog.close()
-
-    for doer in doers:
-        assert doer.configer.opened == False
-        assert not os.path.exists(doer.configer.path)
-
-    # start over
-    doist.tyme = 0.0
-    doist.do(doers=doers)
-    assert doist.tyme == limit
-    for doer in doers:
-        assert doer.configer.opened == False
-        assert not os.path.exists(doer.configer.path)
+        cfr1.close(clear=True)
+        for cfr in (cfr0, cfr1):
+            assert cfr.opened == False
+            assert not os.path.exists(cfr.path)
 
     # test with filed == True
     cfr0 = Configer(name='test0', temp=True, reopen=False, filed=True)
-    assert cfr0.opened == False
-    assert cfr0.path == None
-    assert cfr0.file == None
-
-    cfrDoer0 = ConfigerDoer(configer=cfr0)
-    assert cfrDoer0.configer == cfr0
-    assert cfrDoer0.configer.opened == False
-
     cfr1 = Configer(name='test1', temp=True, reopen=False, filed=True)
-    assert cfr1.opened == False
-    assert cfr1.path == None
-    assert cfr0.file == None
+    for cfr in (cfr0, cfr1):
+        assert cfr.opened == False
+        assert cfr.path == None
+        assert cfr.file == None
 
-    cfrDoer1 = ConfigerDoer(configer=cfr1)
-    assert cfrDoer1.configer == cfr1
-    assert cfrDoer1.configer.opened == False
+    for _ in range(2):  # what was closed and cleared can be opened again
+        for cfr in (cfr0, cfr1):
+            cfr.reopen()
+            assert cfr.opened
+            assert os.path.join('_test', 'keri', 'cf', 'main') in cfr.path
+            assert cfr.path.endswith(".json")
+            assert cfr.file is not None
+            assert not cfr.file.closed
 
-    limit = 0.25
-    tock = 0.03125
-    doist = doing.Doist(limit=limit, tock=tock)
+        # closing one leaves the other open
+        cfr0.close(clear=True)
+        assert cfr0.opened == False
+        assert cfr1.opened == True
 
-    doers = [cfrDoer0, cfrDoer1]
-
-    doist.doers = doers
-    doist.enter()
-    assert len(doist.deeds) == 2
-    assert [val[1] for val in doist.deeds] == [0.0, 0.0]  #  retymes
-    for doer in doers:
-        assert doer.configer.opened
-        assert os.path.join('_test', 'keri', 'cf', 'main') in doer.configer.path
-        assert  doer.configer.path.endswith(".json")
-        assert doer.configer.file is not None
-        assert not doer.configer.file.closed
-
-    doist.recur()
-    assert doist.tyme == 0.03125  # on next cycle
-    assert len(doist.deeds) == 2
-    for doer in doers:
-        assert doer.configer.opened
-        assert doer.configer.file is not None
-        assert not doer.configer.file.closed
-
-    for dog, retyme, index in doist.deeds:
-        dog.close()
-
-    for doer in doers:
-        assert doer.configer.opened == False
-        assert not os.path.exists(doer.configer.path)
-        assert doer.configer.file is None
-
-    # start over
-    doist.tyme = 0.0
-    doist.do(doers=doers)
-    assert doist.tyme == limit
-    for doer in doers:
-        assert doer.configer.opened == False
-        assert not os.path.exists(doer.configer.path)
-        assert doer.configer.file is None
+        cfr1.close(clear=True)
+        for cfr in (cfr0, cfr1):
+            assert cfr.opened == False
+            assert not os.path.exists(cfr.path)
+            assert cfr.file is None or cfr.file.closed
 
     """End Test"""
-
-
 
 
 if __name__ == "__main__":

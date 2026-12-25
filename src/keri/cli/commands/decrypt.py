@@ -5,8 +5,6 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from ..common import Parsery, existingHab
 
 from ...kering import ConfigurationError
@@ -27,17 +25,13 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    kwa = dict(args=args)
-    return [doing.doify(decrypt, **kwa)]
+    decrypt(args)
 
 
-def decrypt(tymth, tock=0.0, **opts):
+def decrypt(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
-
     name = args.name
     alias = args.alias
     base = args.base

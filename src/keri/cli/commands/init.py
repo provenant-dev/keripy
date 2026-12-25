@@ -6,8 +6,7 @@ keri.kli.commands module
 import argparse
 import getpass
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
 from ..common import Parsery, parseVersion
 
@@ -28,8 +27,7 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    init = InitDoer(args)
-    return [init]
+    init(args)
 
 
 parser = argparse.ArgumentParser(description='Create a database and keystore',
@@ -55,62 +53,56 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
                     help='KERI protocol version for initialization-time parsing, such as 1.0 or 2.0')
 
 
-class InitDoer(doing.DoDoer):
+def init(args):
+    """ Create keystore, database and credential store and resolve the OOBIs of the
+    configuration file
 
-    def __init__(self, args, **kwa):
-        self.args = args
-        super(InitDoer, self).__init__(doers=[doing.doify(self.initialize)])
+    Parameters:
+        args(Namespace): arguments object from command line
+    """
+    name = args.name
+    if name is None or name == "":
+        raise ConfigurationError("Name is required and can not be empty")
 
-    def initialize(self, tymth, tock=0.0, **kwa):
+    base = args.base
+    temp = args.temp
+    bran = args.bran
+    configFile = args.configFile
+    configDir = args.configDir
+    version = args.version
 
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+    if not args.nopasscode and not bran:
+        print("Creating encrypted keystore, please enter your 21 character passcode:")
+        while True:
+            bran = getpass.getpass("Passcode: ")
+            retry = getpass.getpass("Re-enter passcode: ")
 
-        args = self.args
-        name = args.name
-        if name is None or name == "":
-            raise ConfigurationError("Name is required and can not be empty")
+            if bran != retry:
+                print("Passcodes do not match, try again.")
+            else:
+                break
 
-        base = args.base
-        temp = args.temp
-        bran = args.bran
-        configFile = args.configFile
-        configDir = args.configDir
-        version = args.version
+    kwa = dict()
+    kwa["salt"] = args.salt
+    kwa["bran"] = bran
+    kwa["aeid"] = args.aeid
+    kwa["seed"] = args.seed
+    if version is not None:
+        kwa["version"] = version
+    if args.salt is None:
+        kwa["algo"] = Algos.randy
 
-        if not args.nopasscode and not bran:
-            print("Creating encrypted keystore, please enter your 21 character passcode:")
-            while True:
-                bran = getpass.getpass("Passcode: ")
-                retry = getpass.getpass("Re-enter passcode: ")
+    cf = None
+    if configFile is not None:
+        cf = Configer(name=configFile,
+                      base="",
+                      headDirPath=configDir,
+                      temp=False,
+                      reopen=True,
+                      clear=False)
 
-                if bran != retry:
-                    print("Passcodes do not match, try again.")
-                else:
-                    break
-
-        kwa = dict()
-        kwa["salt"] = args.salt
-        kwa["bran"] = bran
-        kwa["aeid"] = args.aeid
-        kwa["seed"] = args.seed
-        if version is not None:
-            kwa["version"] = version
-        if args.salt is None:
-            kwa["algo"] = Algos.randy
-
-        cf = None
-        if configFile is not None:
-            cf = Configer(name=configFile,
-                          base="",
-                          headDirPath=configDir,
-                          temp=False,
-                          reopen=True,
-                          clear=False)
-
-        hby = Habery(name=name, base=base, temp=temp, cf=cf, **kwa)
+    hby = Habery(name=name, base=base, temp=temp, cf=cf, **kwa)
+    try:
         rgy = Regery(hby=hby, name=name, base=base, temp=temp)
 
         print("KERI Keystore created at:", hby.ks.path)
@@ -123,11 +115,8 @@ class InitDoer(doing.DoDoer):
         if oc:
             print(f"\nLoading {oc} OOBIs...")
 
-            obi = Oobiery(hby=hby, version=version)
-            self.extend(obi.doers)
-
-            while oc > hby.db.roobi.cnt():
-                yield 0.25
+            obi = Oobiery.start(hby=hby, version=version)
+            hby.until(lambda: hby.db.roobi.cnt() >= oc)
 
             for (oobi,), obr in hby.db.roobi.getTopItemIter():
                 if obr.state in (Result.resolved,):
@@ -135,24 +124,18 @@ class InitDoer(doing.DoDoer):
                 if obr in (Result.failed,):
                     print(oobi, "failed")
 
-            self.remove(obi.doers)
+            obi.stop()
 
         wc = [oobi for (oobi,), _ in hby.db.woobi.getTopItemIter()]
         if len(wc) > 0:
             print(f"\nAuthenticating Well-Knowns...")
-            authn = Authenticator(hby=hby)
-            self.extend(authn.doers)
+            authn = Authenticator.start(hby=hby)
 
-            while True:
-                cap = []
-                for (_,), wk in hby.db.wkas.getTopItemIter(keys=b''):
-                    cap.append(wk.url)
+            def known():
+                """ Returns True once each of them has been authenticated """
+                return set(wc) <= {wk.url for _, wk in hby.db.wkas.getTopItemIter(keys=b'')}
 
-                if set(wc) & set(cap) == set(wc):
-                    break
-
-                yield 0.5
-
-            self.remove(authn.doers)
-
+            hby.until(known)
+            authn.stop()
+    finally:
         hby.close()

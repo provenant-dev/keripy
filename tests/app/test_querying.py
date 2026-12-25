@@ -3,303 +3,147 @@
 keri.app.querying module
 
 """
-from hio.base import doing
+from keri.kering import Ilks, Roles, Schemes, Vrsn_1_0, Vrsn_2_0, Kinds
+from keri.app import KeyStateNoticer, SeqNoQuerier, AnchorQuerier, openHby
 
-from keri.kering import Vrsn_1_0, Vrsn_2_0, Kinds
-from keri.app import (QueryDoer, KeyStateNoticer, LogQuerier,
-                      SeqNoQuerier, AnchorQuerier, openHby)
-
-from keri.core import SerderKERI, Parser, Kevery, reply
+from keri.core import SerderKERI, Parser, Kevery
 from keri.db import dgKey
 
+from tests.crewing import Recorder, crewing
 
 
-def test_querying():
+class Asked:
+    """Queries that reached the subject's endpoint, oldest first"""
+
+    def __init__(self, version):
+        self.recorder = Recorder()
+        self.version = version
+
+    def queries(self):
+        found = []
+        for stream in self.recorder.streams("/"):
+            for parsed in Parser(version=self.version).parse(ims=stream, framed=True,
+                                                             processive=False) or []:
+                if parsed.serder.ilk == Ilks.qry:
+                    found.append(parsed.serder)
+        return found
+
+
+def checkQuerying(crew, hby, hby1, inqHab, subHab, asked, **kwa):
+    """Runs every querier against a subject whose endpoint only listens.
+
+    asked is what that endpoint received. kwa are the version and kind of queries.
+    """
+    ends = dict(hby=hby, hab=inqHab, pre=subHab.pre)
+    version = kwa.get("version", Vrsn_1_0)
+
+    def query(route, count):
+        """Wait until the subject was sent count queries, and return the last"""
+        serder = crew.wait(lambda: len(asked.queries()) >= count and asked.queries()[-1],
+                           what=f"query {count}")
+        assert len(asked.queries()) == count
+        assert serder.pvrsn == version
+        assert serder.kind == kwa.get("kind", Kinds.json)
+        assert serder.ked["r"] == route
+        assert serder.ked["q"]["i"] == subHab.pre
+        return serder.ked["q"]
+
+    def saved():
+        """The notice that the subject's key state was saved"""
+        return dict(kin="keyStateSaved", ksn=subHab.kever.state()._asdict())
+
+    # What we have is up to date, so the notice ends the wait
+    hby.kvy.cues.clear()
+    noticer = crew.start(KeyStateNoticer, cues=hby.kvy.cues, **ends, **kwa)
+    noticing = noticer.query()
+    q = query("ksn", 1)
+    assert q["s"] == q["fn"] == "0"
+    assert crew.pending(noticing)
+    hby.kvy.cues.append(saved())
+    crew.get(noticing)
+    assert len(hby.kvy.cues) == 0
+    assert crew.alive(noticer)
+    crew.wait(lambda: crew.running("WitnessInquisitor") == 0, what="inquisitor removed")
+
+    # We are behind, so the notice makes it ask for the logs and wait for them
+    rot = subHab.rotate(framed=True, version=version, kind=subHab.iserder.kind, gvrsn=version)
+    noticer = crew.start(KeyStateNoticer, cues=hby.kvy.cues, **ends, **kwa)
+    noticing = noticer.query()
+    query("ksn", 2)
+    hby.kvy.cues.append(saved())
+    q = query("logs", 3)
+    assert q["s"] == q["fn"] == "0"
+    assert len(hby.kvy.cues) == 0
+    assert crew.pending(noticing)
+    Parser(version=version).parseOne(ims=bytearray(rot), kvy=inqHab.kvy)
+    crew.get(noticing)
+
+    # A sequence number that we do not have yet
+    q = crew.start(SeqNoQuerier, sn=5, **ends, **kwa)
+    waiting = q.query()
+    q = query("logs", 4)
+    assert (q["fn"], q["s"]) == ("0", "5")
+    assert crew.pending(waiting)
+
+    q = crew.start(SeqNoQuerier, fn=2, sn=4, **ends, **kwa)
+    waiting = q.query()
+    q = query("logs", 5)
+    assert (q["fn"], q["s"]) == ("2", "4")
+    assert crew.pending(waiting)
+
+    # An anchor that does not exist yet
+    anchorer = crew.start(AnchorQuerier, anchor={'s': '5'}, **ends, **kwa)
+    waiting = anchorer.query()
+    assert query("logs", 6)["a"] == {'s': '5'}
+    assert crew.pending(waiting)
+
+    # A sequence number that we already have needs no question
+    crew.get(crew.start(SeqNoQuerier, sn=1, **ends, **kwa).query())
+
+    # Nobody knows where to ask about an unknown AID, so these ask nothing and wait
+    ends["pre"] = "ExxCHAI9bkl50F5SCKl2AWQbFGKeJtz0uxM2diTMxMQA"
+    for unknown in (crew.start(SeqNoQuerier, sn=1, **ends, **kwa),
+                    crew.start(AnchorQuerier, anchor={'s': '5'}, **ends, **kwa)):
+        assert crew.pending(unknown.query())
+        assert crew.alive(unknown)
+    assert len(asked.queries()) == 6
+
+
+def endpoint(crew, inqHab, subHab, port, version, **kwa):
+    """Tell the inquisitor where to ask the subject, and listen there"""
+    kwa.update(version=version, gvrsn=version)
+    parser = Parser(version=version)
+    parser.parse(ims=bytearray(subHab.msgOwnInception(framed=True, gvrsn=version)), kvy=inqHab.kvy)
+    for msg in (subHab.makeEndRole(eid=subHab.pre, role=Roles.controller, **kwa),
+                subHab.makeLocScheme(url=f"http://127.0.0.1:{port}", scheme=Schemes.http, **kwa)):
+        inqHab.psr.parse(ims=bytearray(msg))
+    asked = Asked(version)
+    crew.http(asked.recorder.app, port)
+    return asked
+
+
+def test_querying(unused_tcp_port):
     with openHby(version=Vrsn_1_0) as hby, \
-            openHby(version=Vrsn_1_0) as hby1:
-        inqHab = hby.makeHab(name="inquisitor", version=Vrsn_1_0, kind=Kinds.json)
-        subHab = hby1.makeHab(name="subject", version=Vrsn_1_0, kind=Kinds.json)
-        qdoer = QueryDoer(hby=hby, hab=inqHab, kvy=hby.kvy, pre=subHab.pre)
+            openHby(version=Vrsn_1_0) as hby1, \
+            crewing() as crew:
+        v1 = dict(version=Vrsn_1_0, kind=Kinds.json)
+        inqHab = hby.makeHab(name="inquisitor", **v1)
+        subHab = hby1.makeHab(name="subject", **v1)
+        asked = endpoint(crew, inqHab, subHab, unused_tcp_port, Vrsn_1_0, kind=Kinds.json)
 
-        icp = subHab.msgOwnInception(framed=True, gvrsn=Vrsn_1_0)
-        Parser(version=Vrsn_1_0).parseOne(ims=bytearray(icp), kvy=inqHab.kvy)
-
-        assert qdoer is not None
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-        # doist.do(doers=doers)
-        deeds = doist.enter(doers=[qdoer])
-
-        assert len(qdoer.doers) == 1
-        ksnDoer = qdoer.doers[0]
-        assert isinstance(ksnDoer, KeyStateNoticer)
-        assert len(ksnDoer.witq.msgs) == 1
-        msg = ksnDoer.witq.msgs.popleft()
-        assert msg["src"] == inqHab.pre
-        assert msg["pre"] == subHab.pre
-        assert msg["r"] == "ksn"
-        assert msg["q"] == {'fn': '0', 's': '0'}
-        assert msg["wits"] is None
-
-        doist.recur(deeds=deeds)
-
-        # Cue up a saved key state equal to the one we have
-        hby.kvy.cues.clear()
-        ksr = subHab.kever.state()
-        rpy = reply(route="/ksn", data=ksr._asdict(), version=Vrsn_1_0, kind=Kinds.json)
-        cue = dict(kin="keyStateSaved", ksn=ksr._asdict())
-        hby.kvy.cues.append(cue)
-
-        doist.recur(deeds=deeds)
-
-        # We already have up to date key state so loaded will be true
-        assert qdoer.done is True
-        assert len(hby.kvy.cues) == 0
-
-        # create a new query doer
-        qdoer = QueryDoer(hby=hby, hab=inqHab, kvy=hby.kvy, pre=subHab.pre)
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-        # rotate AID and submit as a new keyStateSave
-        rot = subHab.rotate(framed=True, version=Vrsn_1_0, kind=Kinds.json, gvrsn=Vrsn_1_0)
-        ksr = subHab.kever.state()
-        rpy = reply(route="/ksn", data=ksr._asdict(), version=Vrsn_1_0, kind=Kinds.json)
-        cue = dict(kin="keyStateSaved", ksn=ksr._asdict())
-        hby.kvy.cues.append(cue)
-        deeds = doist.enter(doers=[qdoer])
-        doist.recur(deeds=deeds)
-
-        # We are behind in key state, so we aren't done and have queried for the logs
-        assert qdoer.done is False
-        assert len(qdoer.doers) == 1
-        ksnDoer = qdoer.doers[0]
-        assert isinstance(ksnDoer, KeyStateNoticer)
-        assert len(ksnDoer.witq.msgs) == 1
-
-        assert len(ksnDoer.doers) == 1
-        logDoer = ksnDoer.doers[0]
-        assert isinstance(logDoer, LogQuerier)
-        assert len(hby.kvy.cues) == 0
-
-        Parser(version=Vrsn_1_0).parseOne(ims=bytearray(rot), kvy=inqHab.kvy)
-        doist.recur(deeds=deeds)
-
-        assert qdoer.done is True
-
-        # Test sequence querier
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, sn=5)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 0
-
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, sn=1)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, fn=2, sn=4)
-        assert len(sdoer.witq.msgs) == 1
-        msg = sdoer.witq.msgs.pull()
-        query = msg['q']
-        assert query == {'fn': '2', 's': '4'}
-
-        # Test with originally unknown AID
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre="ExxCHAI9bkl50F5SCKl2AWQbFGKeJtz0uxM2diTMxMQA", sn=1)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        # Test anchor querier
-        adoer = AnchorQuerier(hby=hby, hab=inqHab, pre=subHab.pre, anchor={'s': '5'})
-        assert len(adoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[adoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        # Test with originally unknown AID
-        adoer = AnchorQuerier(hby=hby, hab=inqHab, pre="ExxCHAI9bkl50F5SCKl2AWQbFGKeJtz0uxM2diTMxMQA",
-                              anchor={'s': '5'})
-        assert len(adoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[adoer])
-        doist.recur(deeds=deeds)
-        assert len(adoer.witq.msgs) == 1
+        checkQuerying(crew, hby, hby1, inqHab, subHab, asked, gvrsn=Vrsn_1_0, **v1)
 
 
-def test_querying_v2():
+def test_querying_v2(unused_tcp_port):
     with openHby() as hby, \
-            openHby() as hby1:
+            openHby() as hby1, \
+            crewing() as crew:
         inqHab = hby.makeHab(name="inquisitor", kind=Kinds.cesr)
         subHab = hby1.makeHab(name="subject", kind=Kinds.cesr)
-        qdoer = QueryDoer(hby=hby, hab=inqHab, kvy=hby.kvy, pre=subHab.pre,
-                          version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
+        asked = endpoint(crew, inqHab, subHab, unused_tcp_port, Vrsn_2_0, kind=Kinds.cesr)
 
-        icp = subHab.msgOwnInception(framed=True)
-        Parser().parseOne(ims=bytearray(icp), kvy=inqHab.kvy)
-
-        assert qdoer is not None
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-        deeds = doist.enter(doers=[qdoer])
-
-        assert len(qdoer.doers) == 1
-        ksnDoer = qdoer.doers[0]
-        assert isinstance(ksnDoer, KeyStateNoticer)
-        assert len(ksnDoer.witq.msgs) == 1
-        msg = ksnDoer.witq.msgs.popleft()
-        assert msg["src"] == inqHab.pre
-        assert msg["pre"] == subHab.pre
-        assert msg["r"] == "ksn"
-        assert msg["q"] == {'fn': '0', 's': '0'}
-        assert msg["wits"] is None
-        assert msg["kwa"]["version"] == Vrsn_2_0
-        assert msg["kwa"]["kind"] == Kinds.cesr
-        assert msg["kwa"]["gvrsn"] == Vrsn_2_0
-
-        doist.recur(deeds=deeds)
-
-        # Cue up a saved key state equal to the one we have
-        hby.kvy.cues.clear()
-        ksr = subHab.kever.state()
-        cue = dict(kin="keyStateSaved", ksn=ksr._asdict())
-        hby.kvy.cues.append(cue)
-
-        doist.recur(deeds=deeds)
-
-        # We already have up to date key state so loaded will be true
-        assert qdoer.done is True
-        assert len(hby.kvy.cues) == 0
-
-        # create a new query doer
-        qdoer = QueryDoer(hby=hby, hab=inqHab, kvy=hby.kvy, pre=subHab.pre,
-                          version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-
-        # rotate AID and submit as a new keyStateSave
-        rot = subHab.rotate(framed=True, kind=Kinds.cesr)
-        ksr = subHab.kever.state()
-        cue = dict(kin="keyStateSaved", ksn=ksr._asdict())
-        hby.kvy.cues.append(cue)
-        deeds = doist.enter(doers=[qdoer])
-        doist.recur(deeds=deeds)
-
-        # We are behind in key state, so we aren't done and have queried for the logs
-        assert qdoer.done is False
-        assert len(qdoer.doers) == 1
-        ksnDoer = qdoer.doers[0]
-        assert isinstance(ksnDoer, KeyStateNoticer)
-        assert len(ksnDoer.witq.msgs) == 1
-
-        assert len(ksnDoer.doers) == 1
-        logDoer = ksnDoer.doers[0]
-        assert isinstance(logDoer, LogQuerier)
-        assert len(hby.kvy.cues) == 0
-
-        Parser().parseOne(ims=bytearray(rot), kvy=inqHab.kvy)
-        doist.recur(deeds=deeds)
-
-        assert qdoer.done is True
-
-        # Test sequence querier
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, sn=5,
-                              version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 0
-
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, sn=1,
-                              version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre=subHab.pre, fn=2, sn=4,
-                              version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(sdoer.witq.msgs) == 1
-        msg = sdoer.witq.msgs.pull()
-        query = msg['q']
-        assert query == {'fn': '2', 's': '4'}
-        assert msg["kwa"]["version"] == Vrsn_2_0
-        assert msg["kwa"]["kind"] == Kinds.cesr
-        assert msg["kwa"]["gvrsn"] == Vrsn_2_0
-
-        # Test with originally unknown AID
-        sdoer = SeqNoQuerier(hby=hby, hab=inqHab, pre="ExxCHAI9bkl50F5SCKl2AWQbFGKeJtz0uxM2diTMxMQA",
-                              sn=1, version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(sdoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[sdoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        # Test anchor querier
-        adoer = AnchorQuerier(hby=hby, hab=inqHab, pre=subHab.pre, anchor={'s': '5'},
-                              version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(adoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[adoer])
-        doist.recur(deeds=deeds)
-        assert len(sdoer.witq.msgs) == 1
-
-        # Test with originally unknown AID
-        adoer = AnchorQuerier(hby=hby, hab=inqHab, pre="ExxCHAI9bkl50F5SCKl2AWQbFGKeJtz0uxM2diTMxMQA",
-                              anchor={'s': '5'}, version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
-        assert len(adoer.witq.msgs) == 1
-
-        tock = 0.03125
-        limit = 1.0
-        doist = doing.Doist(limit=limit, tock=tock, real=True)
-        deeds = doist.enter(doers=[adoer])
-        doist.recur(deeds=deeds)
-        assert len(adoer.witq.msgs) == 1
+        checkQuerying(crew, hby, hby1, inqHab, subHab, asked,
+                      version=Vrsn_2_0, kind=Kinds.cesr, gvrsn=Vrsn_2_0)
 
         # KRAM assertions for a v2 query parsed by the receiver
         icp = inqHab.msgOwnInception(framed=True)

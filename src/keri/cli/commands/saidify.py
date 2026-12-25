@@ -6,8 +6,7 @@ keri.kli.commands module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
 from ...core import Saider
 
@@ -28,15 +27,10 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    kwa = dict(args=args)
-    return [doing.doify(saidify, **kwa)]
+    saidify(args)
 
 
-def saidify(tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
-
+def saidify(args):
     with open(args.file, 'r') as f:
         sad = json.load(f)
         _, out = Saider.saidify(sad=sad, label=args.label)

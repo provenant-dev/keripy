@@ -7,8 +7,7 @@ keri.kli.commands.contacts.find module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby
 
@@ -31,16 +30,13 @@ parser.add_argument('--value', '-v', help='value or regex pattern to match', req
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(find, **kwa)]
+    find(args)
 
 
-def find(tymth, tock=0.0, **opts):
+def find(args):
     """ Command line handler for finding contacts by field value
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

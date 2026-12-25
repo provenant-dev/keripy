@@ -6,15 +6,15 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, existingHab
 
 from ....kering import MissingEntryError
 
-from ....app import (HaberyDoer, GroupHab,
-                     httpClient, createCESRRequest)
+from ....app import GroupHab
+from ....acting import clock
+from ....app.indirecting import mailboxSource
 
 
 logger = ogler.getLogger()
@@ -28,70 +28,35 @@ parser.add_argument("--verbose", "-V", help="print JSON of all current events", 
 
 
 def handler(args):
-    """
-    Submit KERI identifier prefix to its witnesses for receipts.
+    """ Command line handler for printing the messages in a mailbox """
+    read(name=args.name, base=args.base, alias=args.alias, bran=args.bran, witness=args.witness,
+         verbose=args.verbose)
+
+
+def read(name, base, alias, bran, witness, verbose):
+    """ Print the local index of each topic and the messages in the mailbox at a witness
 
     Parameters:
-        args(Namespace): arguments object from command line
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the local identifier
+        bran (str): passcode of the keystore
+        witness (str): qb64 identifier prefix of the witness or mailbox
+        verbose (bool): True means print messages in full
     """
-
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    witness = args.witness
-    verbose = args.verbose
-
-    icpDoer = ReadDoer(name=name, base=base, alias=alias, bran=bran, witness=witness, verbose=verbose)
-
-    doers = [icpDoer]
-    return doers
-
-
-class ReadDoer(doing.DoDoer):
-    """ DoDoer for creating a new identifier prefix and Hab with an alias.
-    """
-
-    def __init__(self, name, base, alias, bran, witness, verbose):
-
-        hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.alias = alias
-        self.hby = hby
-        self.witness = witness
-        self.verbose = verbose
-
-        doers = [self.hbyDoer, doing.doify(self.readDo)]
-
-        super(ReadDoer, self).__init__(doers=doers)
-
-    def readDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.habByName(name=self.alias)
-        topics = {"/receipt": 0, "/replay": 0, "/multisig": 0, "/credential": 0, "/delegate": 0, "/challenge": 0,
-                  "/oobi": 0, "/reply": 0}
+    with existingHab(name=name, alias=alias, base=base, bran=bran) as (_, hab):
+        topics = {"/receipt": 0, "/replay": 0, "/multisig": 0, "/credential": 0, "/delegate": 0,
+                  "/challenge": 0, "/oobi": 0, "/reply": 0}
+        asker = hab.mhab if isinstance(hab, GroupHab) else hab
+        msg = asker.query(pre=hab.pre, src=witness, route="mbx",
+                          query=dict(pre=hab.pre, topics=topics))
         try:
-            client, clientDoer = httpClient(hab, self.witness)
+            source = mailboxSource(hab, witness, msg, timeout=30.0)
         except MissingEntryError as e:
-            raise ValueError(f"error connecting to witness {self.witness}: {e}")
-
-        self.extend([clientDoer])
+            raise ValueError(f"error connecting to witness {witness}: {e}")
 
         print("Local Index per Topic")
-        witrec = hab.db.tops.get((hab.pre, self.witness))
+        witrec = hab.db.tops.get((hab.pre, witness))
         if witrec:
             for topic in witrec.topics:
                 print(f"   Topic {topic}:   {witrec.topics[topic]}")
@@ -99,21 +64,14 @@ class ReadDoer(doing.DoDoer):
             print("\tNo local index")
         print()
 
-        q = dict(pre=hab.pre, topics=topics)
-        if isinstance(hab, GroupHab):
-            msg = hab.mhab.query(pre=hab.pre, src=self.witness, route="mbx", query=q)
-        else:
-            msg = hab.query(pre=hab.pre, src=self.witness, route="mbx", query=q)
+        events = []
+        for evt in source:
+            if not events:
+                clock.after(1.0, source.close)  # collect what arrives within a second
+            events.append(evt)
 
-        createCESRRequest(msg, client, dest=self.witness)
-
-        while client.requests or (not client.events and not client.requests):
-            yield self.tock
-
-        yield 1.0
         print("Messages:")
-        while client.events:
-            evt = client.events.popleft()
+        for evt in events:
             if "id" not in evt or "data" not in evt or "name" not in evt:
                 print(f"bad mailbox event: {evt}")
                 continue
@@ -121,13 +79,10 @@ class ReadDoer(doing.DoDoer):
             msg = evt["data"]
             tpc = evt["name"]
 
-            if not self.verbose:
+            if not verbose:
                 print(f"Topic {tpc}: {idx}: {msg[0:20]}")
             else:
                 print(f"  Topic: {tpc}")
                 print(f"  Index: {idx}")
                 print(f"  {msg}")
                 print()
-
-        self.remove([self.hbyDoer, clientDoer])
-        return

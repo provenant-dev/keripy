@@ -6,8 +6,7 @@ keri.kli.common.passcode.set module
 import argparse
 import getpass
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import Parsery, existingHby
 
@@ -27,16 +26,13 @@ def handler(args):
     """ Command line status handler
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(set_passcode, **kwa)]
+    set_passcode(args)
 
 
-def set_passcode(tymth, tock=0.0, **opts):
+def set_passcode(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

@@ -6,8 +6,8 @@ keri.app.delegating module
 module for enveloping and forwarding KERI message
 """
 
-from hio.base import doing
-from hio.help import ogler
+from ..acting import Actor
+from ..help import ogler
 
 from .agenting import WitnessInquisitor, Receiptor, WitnessPublisher
 from .forwarding import Poster
@@ -21,35 +21,56 @@ from ..peer.exchanging import serializeParsedSubstream
 logger = ogler.getLogger()
 
 
-class Anchorer(doing.DoDoer):
-    """Anchorer subclass of DoDoer
-    Sends messages to Delegator of an identifier and wait for the anchoring event to
-    be processed to ensure the inception or rotation event has been approved by the delegator.
+class Anchorer(Actor):
+    """Sends an event of a delegated identifier to its witnesses and its delegator,
+    waits for the approving event of the delegator, and then sends the KEL of the
+    delegator to the witnesses. Progress is kept in escrow databases, so work goes on
+    after a restart.
 
-    Removes all Doers and exits as Done once the event has been anchored.
+    Use .delegation to start and delegated() to test for completion."""
 
-    """
+    Period = 0.5  # seconds between processing escrows
 
-    def __init__(self, hby, proxy=None, auths=None, version=None, kind=None, **kwa):
+    def __init__(self, hby, proxy=None, auths=None, version=None, kind=None):
         """
-        Initialize Anchorer.
-
         Parameters:
-            hby (Habery): local controller database for this Anchorer
-            proxy (Hab): optional proxy Habitat to use for sending messages
-            auths (list[str]): TOTP authentication codes to send to witnesses to authorize event receipting
-        """
+            hby (Habery): Database and keystore environment
+            proxy (Hab): Optional proxy identifier for sending messages to delegator
+            auths (dict): Optional witness authentication codes keyed by witness AID
+            version (Versionage|None): protocol version of messages created
+            kind (str|None): serialization kind of messages created"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.version = version
         self.kind = kind if kind is not None else Kinds.json
-        self.postman = Poster(hby=hby, version=self.version, kind=self.kind)
-        self.witq = WitnessInquisitor(hby=hby)
-        self.witDoer = Receiptor(hby=self.hby)
-        self.publishers = dict()
         self.proxy = proxy
         self.auths = auths
+        self._delegating = set()  # prefixes for which .delegation was called
+        self._receipted = set()  # (pre, sn) of events with witness receipts
+        self._published = set()  # (pre, said) of events whose delegator is published
 
-        super(Anchorer, self).__init__(doers=[self.witq, self.witDoer, self.postman, doing.doify(self.escrowDo)], **kwa)
+    @property
+    def postman(self):
+        """Proxy of Poster that sends to the delegator"""
+        return self.child(Poster, hby=self.hby, version=self.version, kind=self.kind)
+
+    @property
+    def witq(self):
+        """Proxy of WitnessInquisitor that asks for the approval"""
+        return self.child(WitnessInquisitor, hby=self.hby)
+
+    @property
+    def receiptor(self):
+        """Proxy of Receiptor that gets the receipts"""
+        return self.child(Receiptor, hby=self.hby)
+
+    @property
+    def publisher(self):
+        """Proxy of WitnessPublisher that sends the delegator's KEL"""
+        return self.child(WitnessPublisher, hby=self.hby)
+
+    def opened(self):
+        self.sweep()
 
     def delegation(self, pre, sn=None, proxy=None, auths=None, version=None):
         """
@@ -69,7 +90,7 @@ class Anchorer(doing.DoDoer):
         if proxy is not None:
             self.proxy = proxy
 
-        self.publishers[pre] = WitnessPublisher(hby=self.hby)
+        self._delegating.add(pre)
         # load the hab of the delegated identifier to anchor
         hab = self.hby.habs[pre]
         delpre = hab.kever.delpre  # get the delegator identifier
@@ -84,53 +105,32 @@ class Anchorer(doing.DoDoer):
 
         # Send exn message for notification purposes
         srdr = SerderKERI(raw=evt)
-        self.witDoer.msgs.append(dict(pre=pre, sn=srdr.sn, auths=self.auths))
+        self.receiptor.receipt.defer(pre, srdr.sn, self.auths, done=self.me.receipted)
         self.hby.db.dpwe.pin(keys=(srdr.pre, srdr.said), val=srdr)
 
     def complete(self, prefixer, number, diger=None):
-        """ Check for completed delegation for the specific delegation event
-
-        Parameters:
-            prefixer (Prefixer): qb64 identifier prefix of event to check
-            number (Number.huge): number of event to check
-            diger (Diger): optional digest of event to verify
+        """ Check for completed delegation protocol for the specific event. See
+        delegated()
 
         Returns:
-            bool: True if delegation protocol is complete, False otherwise
-        """
-        cdiger = self.hby.db.cdel.get(keys=prefixer.qb64b, on=number.sn)
-        if not cdiger:
-            return False
-        else:
-            if diger and (cdiger.qb64 != diger.qb64):
-                raise ValidationError(f"invalid delegation protocol escrowed event {cdiger.qb64}-{diger.qb64}")
+            bool: True means delegation protocol completed for event"""
+        return delegated(self.hby, prefixer, number, diger)
 
-        return True
+    def receipted(self, pre, sn):
+        """Message from Receiptor that event at sn of pre has its receipts"""
+        self._receipted.add((pre, sn))
+        self.sweep()
 
-    def escrowDo(self, tymth, tock=1.0, **kwa):
-        """ Process escrows of delegation events waiting to be completed.
+    def published(self, keys):
+        """Message from WitnessPublisher that delegator is published for the event
+        given by keys (pre, said)"""
+        self._published.add(keys)
+        self.sweep()
 
-        Steps involve:
-           1. Sending local event with sig to other participants
-           2. Waiting for signature threshold to be met.
-           3. If elected and delegated identifier, send complete event to delegator
-           4. If delegated, wait for delegator's anchored seal
-           5. If elected, send event to witnesses and collect receipts.
-           6. Otherwise, wait for fully receipted event
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value.  Default to 1.0 to slow down processing
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.processEscrows()
-            yield 0.5
+    def sweep(self):
+        """Process escrows, again every half second"""
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
     def processEscrows(self):
         """Process delegation escrows"""
@@ -156,7 +156,7 @@ class Anchorer(doing.DoDoer):
 
                 # Move to escrow waiting for witness receipts
                 logger.info(f"Delegation approval received, {serder.pre} confirmed, publishing to my witnesses")
-                self.publishDelegator(pre)
+                self.publishDelegator(pre, said)
                 self.hby.db.dpub.put(keys=(pre, said), val=serder)
                 self.hby.db.dune.rem(keys=(pre, said))
 
@@ -176,11 +176,7 @@ class Anchorer(doing.DoDoer):
             wigers = self.hby.db.wigs.get(keys=(pre, serder.said))
             if len(wigers) == len(kever.wits):  # We have all of them, this event is finished
                 if len(kever.wits) > 0:
-                    witnessed = False
-                    for cue in self.witDoer.cues:
-                        if cue["pre"] == serder.pre and cue["sn"] == seqner.sn:
-                            witnessed = True
-                    if not witnessed:
+                    if (serder.pre, seqner.sn) not in self._receipted:
                         continue
                 logger.info(f"Witness receipts complete, waiting for delegation approval.")
                 if pre not in self.hby.habs:
@@ -207,56 +203,75 @@ class Anchorer(doing.DoDoer):
                     raise
 
                 srdr = SerderKERI(raw=evt)
+                version = self.version if self.version is not None else self.hby.version
                 exn, atc = delegateRequestExn(phab, delpre=delpre, evt=bytes(evt), aids=smids,
-                                              version=self.postman.version, kind=self.kind)
+                                              version=version, kind=self.kind)
 
                 logger.info(
                     "Sending delegation request exn for %s from %s to delegator %s", srdr.ilk, phab.pre, delpre)
                 logger.debug("Delegation request=\n%s\n", exn.pretty())
-                self.postman.send(hab=phab, dest=hab.kever.delpre, topic="delegate", serder=exn, attachment=atc)
+                self.postman.send.defer(hab=phab, dest=hab.kever.delpre, topic="delegate", serder=exn, attachment=atc)
 
                 del evt[:srdr.size]
                 logger.info("Sending delegation event %s from %s to delegator %s", srdr.ilk, phab.pre, delpre)
                 logger.debug("Delegated inception=\n%s\n", srdr.pretty())
-                self.postman.send(hab=phab, dest=delpre, topic="delegate", serder=srdr, attachment=evt)
+                self.postman.send.defer(hab=phab, dest=delpre, topic="delegate", serder=srdr, attachment=evt)
 
                 seal = dict(i=srdr.pre, s=srdr.snh, d=srdr.said)
                 kwa = dict(version=self.version, gvrsn=self.version, kind=self.kind) if self.version is not None else {}
-                self.witq.query(hab=phab, pre=dkever.prefixer.qb64, anchor=seal, **kwa)
+                self.witq.query.defer(hab=phab, pre=dkever.prefixer.qb64, anchor=seal, **kwa)
 
                 self.hby.db.dpwe.rem(keys=(pre, said))
                 self.hby.db.dune.pin(keys=(srdr.pre, srdr.said), val=srdr)
 
     def processWitnessPublication(self):
-        """
-        Process escrow of partially signed delegation events.  Message processing waits for
-        publication to the witnesses to complete then completes the delegation.
-        """
+        """ Process escrow of partially signed multisig group KEL events.  Message
+        processing will send this local controller's signature to all other participants
+        then this escrow waits for signatures from all other participants"""
         for (pre, said), serder in self.hby.db.dpub.getTopItemIter():  # group partial witness escrow
-            if pre not in self.publishers:
+            if (pre, said) not in self._published:
                 continue
 
-            publisher = self.publishers[pre]
-
-            if not publisher.idle or not publisher.cues:
-                continue
-
-            self.remove([publisher])
-            del self.publishers[pre]
-
+            self._published.discard((pre, said))
             self.hby.db.dpub.rem(keys=(pre, said))
+
             self.hby.db.cdel.put(keys=pre, on=serder.sn, val=Diger(qb64=serder.said))
 
-    def publishDelegator(self, pre):
-        """Publish the delegation event to my witnesses."""
-        if pre not in self.publishers:
+    def publishDelegator(self, pre, said):
+        """Send KEL of delegator of pre to witnesses of pre. Sends .published when
+        done.
+
+        Parameters:
+            pre (str): qb64 of delegatee
+            said (str): qb64 of its event that is now approved"""
+        if pre not in self._delegating:
             return
 
-        publisher = self.publishers[pre]
         hab = self.hby.habs[pre]
-        self.extend([publisher])
-        for msg in hab.db.cloneDelegation(hab.kever):
-            publisher.msgs.append(dict(pre=hab.pre, msg=bytes(msg)))
+        msgs = [bytes(msg) for msg in hab.db.cloneDelegation(hab.kever)]
+        for i, msg in enumerate(msgs, 1):
+            done = self.me.published if i == len(msgs) else None
+            self.publisher.publish.defer(pre=hab.pre, msg=msg, done=done, said=(pre, said))
+
+
+def delegated(hby, prefixer, number, diger=None):
+    """ Check for completed delegation protocol for the specific event. Only reads
+    the database, so usable as test for Habery.until
+
+    Parameters:
+        hby (Habery): of the delegatee
+        prefixer (Prefixer): qb64 identifier prefix of event to check
+        number (Number): sequence number of event to check
+        diger (Diger): optional digest of event to verify
+
+    Returns:
+        bool: True means delegation protocol completed for event"""
+    cdiger = hby.db.cdel.get(keys=prefixer.qb64b, on=number.sn)
+    if not cdiger:
+        return False
+    if diger and (cdiger.qb64 != diger.qb64):
+        raise ValidationError(f"invalid delegation protocol escrowed event {cdiger.qb64}-{diger.qb64}")
+    return True
 
 
 def loadHandlers(hby, exc, notifier):

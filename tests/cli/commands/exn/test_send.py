@@ -2,40 +2,33 @@ import os
 
 import pytest
 
-from hio.base import doing
-
-from keri.app import openHby, runController
+from keri.app import openHby
 from keri.cli.commands.exn import send as send_cmd
-from keri.app import forwarding
+
+from tests.crewing import runCommand, stubActor
 
 
 def patch_poster(monkeypatch):
     calls = []
-    cues = []
 
-    class PosterStub(doing.DoDoer):
-        def __init__(self, **kwargs):
-            self.cues = cues
-            super().__init__(doers=[])
+    def send(*, src, dest, topic, serder, attachment):
+        calls.append(
+            {
+                "src": src,
+                "dest": dest,
+                "topic": topic,
+                "serder": serder,
+                "attachment": bytes(attachment),
+            }
+        )
+        return True  # delivered
 
-        def send(self, *, src, dest, topic, serder, attachment):
-            calls.append(
-                {
-                    "src": src,
-                    "dest": dest,
-                    "topic": topic,
-                    "serder": serder,
-                    "attachment": bytes(attachment),
-                }
-            )
-            cues.append({"dest": dest, "topic": topic, "said": serder.said})
-
-    monkeypatch.setattr(send_cmd, "Poster", PosterStub)
-    return calls, cues
+    monkeypatch.setattr(send_cmd, "Poster", stubActor("Poster", send=send))
+    return calls
 
 
 def test_exn_send_with_json_obj(monkeypatch, capsys, helpers):
-    calls, cues = patch_poster(monkeypatch)
+    calls = patch_poster(monkeypatch)
 
     name = f"test-exn-send-{os.urandom(4).hex()}"
 
@@ -59,13 +52,8 @@ def test_exn_send_with_json_obj(monkeypatch, capsys, helpers):
             '{"words":["red","blue"]}',
         ]
     )
-    assert args.handler is not None
-
-    doers = args.handler(args)
-    assert len(doers) == 1
-
     try:
-        runController(doers=doers)
+        runCommand(args)
 
         assert len(calls) == 1
         call = calls[0]
@@ -75,9 +63,6 @@ def test_exn_send_with_json_obj(monkeypatch, capsys, helpers):
         assert call["serder"].ked["r"] == "/challenge/response"
         assert call["serder"].ked["a"] == {"words": ["red", "blue"]}
 
-        assert len(cues) == 1
-        assert cues[0]["said"] == call["serder"].said
-
         out = capsys.readouterr().out
         assert "Sent EXN message" in out
     finally:
@@ -85,7 +70,7 @@ def test_exn_send_with_json_obj(monkeypatch, capsys, helpers):
 
 
 def test_exn_send_with_data_items(monkeypatch, capsys, helpers):
-    calls, cues = patch_poster(monkeypatch)
+    calls = patch_poster(monkeypatch)
 
     name = f"test-exn-send-{os.urandom(4).hex()}"
 
@@ -111,13 +96,8 @@ def test_exn_send_with_data_items(monkeypatch, capsys, helpers):
             "number=42",
         ]
     )
-    assert args.handler is not None
-
-    doers = args.handler(args)
-    assert len(doers) == 1
-
     try:
-        runController(doers=doers)
+        runCommand(args)
 
         assert len(calls) == 1
         call = calls[0]
@@ -126,9 +106,6 @@ def test_exn_send_with_data_items(monkeypatch, capsys, helpers):
         assert call["topic"] == "challenge"
         assert call["serder"].ked["r"] == "/challenge/response"
         assert call["serder"].ked["a"] == {"words": ["red", "blue"], "number": 42}
-
-        assert len(cues) == 1
-        assert cues[0]["said"] == call["serder"].said
 
         out = capsys.readouterr().out
         assert "Sent EXN message" in out
@@ -159,14 +136,9 @@ def test_exn_send_invalid_sender(monkeypatch, helpers):
             'words=["red","blue"]',
         ]
     )
-    assert args.handler is not None
-
-    doers = args.handler(args)
-    assert len(doers) == 1
-
     try:
         with pytest.raises(ValueError, match="invalid sender alias"):
-            runController(doers=doers)
+            runCommand(args)
     finally:
         helpers.remove_test_dirs(name)
 
@@ -193,13 +165,8 @@ def test_exn_send_invalid_recipient(monkeypatch, capsys, helpers):
             'words=["red","blue"]',
         ]
     )
-    assert args.handler is not None
-
-    doers = args.handler(args)
-    assert len(doers) == 1
-
     try:
         with pytest.raises(ValueError, match="no contact found with alias"):
-            runController(doers=doers)
+            runCommand(args)
     finally:
         helpers.remove_test_dirs(name)

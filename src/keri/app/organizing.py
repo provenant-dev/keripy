@@ -8,6 +8,7 @@ import json
 
 from ordered_set import OrderedSet as oset
 
+from ..acting import owned
 from ..kering import ValidationError
 
 
@@ -30,6 +31,13 @@ class BaseOrganizer:
         self.fielddb = fielddb
         self.imgsdb = imgsdb
 
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.hby.db, "scribe", None)
+
+
+    @owned
     def update(self, pre, data):
         """ Add or update contact information in data for the identifier prefix
 
@@ -53,6 +61,7 @@ class BaseOrganizer:
         for field, val in data.items():
             self.fielddb.pin(keys=(pre, field), val=val)
 
+    @owned
     def replace(self, pre, data):
         """ Replace all contact information for identifier prefix with data
 
@@ -64,6 +73,7 @@ class BaseOrganizer:
         self.rem(pre)
         self.update(pre, data)
 
+    @owned
     def set(self, pre, field, val):
         """ Add or replace one value in contact information for identifier prefix
 
@@ -78,6 +88,7 @@ class BaseOrganizer:
         self.replace(pre, data)
         self.fielddb.pin(keys=(pre, field), val=val)
 
+    @owned
     def unset(self, pre, field):
         """ Remove field from contact information for identifier prefix
 
@@ -91,6 +102,7 @@ class BaseOrganizer:
         self.replace(pre, data)
         self.fielddb.rem(keys=(pre, field))
 
+    @owned
     def rem(self, pre):
         """ Remove all contact information for identifier prefix
 
@@ -218,6 +230,7 @@ class BaseOrganizer:
 
         return list(vals)
 
+    @owned
     def setImg(self, pre, typ, stream):
         """ Upload image for identifier prefix
 

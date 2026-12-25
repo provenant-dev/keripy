@@ -5,13 +5,10 @@ keri.app.cli.commands module
 """
 import argparse
 
-from hio.base import doing
-
-from ...common import Parsery, setupHby
+from ...common import Parsery, setupHby, closing, contactPrefix
 
 from ....kering import Vrsn_1_0
-from ....app import (Notifier, StreamPoster, Organizer,
-                     GroupHab, Multiplexor, MailboxDirector,
+from ....app import (Notifier, StreamPoster, GroupHab, Multiplexor, MailboxDirector,
                      serialize, multisigExn)
 from ....app.grouping import loadHandlers as loadGroupingHandlers
 
@@ -40,141 +37,100 @@ parser.add_argument("--time", help="timestamp for the revocation", required=Fals
 
 
 def handler(args):
-    ed = GrantDoer(name=args.name,
-                   alias=args.alias,
-                   base=args.base,
-                   bran=args.bran,
-                   said=args.said,
-                   recp=args.recipient,
-                   message=args.message,
-                   timestamp=args.time)
-    return [ed]
+    """ Command line handler for granting a credential by way of IPEX """
+    grant(name=args.name, alias=args.alias, base=args.base, bran=args.bran, said=args.said,
+          recp=args.recipient, message=args.message, timestamp=args.time)
 
 
-class GrantDoer(doing.DoDoer):
+def grant(name, alias, base, bran, said, recp, message, timestamp):
+    """ Issue or present a credential to a recipient
 
-    def __init__(self, name, alias, base, bran, said, recp, message, timestamp):
-        self.said = said
-        self.recp = recp
-        self.message = message
-        self.timestamp = timestamp
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.rgy = credentialing.Regery(hby=self.hby, name=name, base=base)
-        self.org = Organizer(hby=self.hby)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        said (str): qb64 SAID of the credential
+        recp (str|None): contact alias or qb64 identifier prefix of the recipient. None
+            means the issuee of the credential
+        message (str): human readable text to send along
+        timestamp (str|None): ISO 8601 datetime of the message. None means now
+    """
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = credentialing.Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
+        hab = hby.habByName(alias)
 
-        self.exc = exchanging.Exchanger(hby=self.hby, handlers=[])
-        loadGroupingHandlers(self.exc, mux)
-        loadProtocolingHandlers(self.hby, exc=self.exc, notifier=notifier)
+        notifier = Notifier(hby)
+        mux = Multiplexor(hby, notifier=notifier)
+        exc = exchanging.Exchanger(hby=hby, handlers=[])
+        loadGroupingHandlers(exc, mux)
+        loadProtocolingHandlers(hby, exc=exc, notifier=notifier)
 
-        mbx = MailboxDirector(hby=self.hby,
+        MailboxDirector.start(hby=hby,
                               topics=["/receipt", "/multisig", "/replay", "/credential"],
-                              exc=self.exc)
+                              exc=exc)
 
-        self.toRemove = [mbx]
-        super(GrantDoer, self).__init__(doers=self.toRemove + [doing.doify(self.grantDo)])
-
-    def grantDo(self, tymth, tock=0.0, **kwa):
-        """ Grant credential by creating /ipex/grant exn message
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        creder, prefixer, seqner, saider = self.rgy.reger.cloneCred(said=self.said)
+        creder, prefixer, seqner, saider = rgy.reger.cloneCred(said=said)
         if creder is None:
-            raise ValueError(f"invalid credential SAID to grant={self.said}")
+            raise ValueError(f"invalid credential SAID to grant={said}")
 
         acdc = serialize(creder, prefixer, seqner, saider)
 
-        if self.recp is None:
-            # Default the recipient to the issuee, resolved via .iseaid so an
-            # aggregate ('acg') credential works here too: its .attrib is None
-            # and its issuee lives at .sad["A"][1]["i"]. Same defect as the one
-            # sendArtifacts had, one step earlier on the same grant path.
-            recp = creder.iseaid
-        elif self.recp in self.hby.kevers:
-            recp = self.recp
-        else:
-            recp = self.org.findExact("alias", self.recp)
-            if len(recp) == 0:
-                raise ValueError(f"no contact found with alias {self.recp!r}")
-            if len(recp) > 1:
-                raise ValueError(f"multiple contacts match alias {self.recp!r}, use prefix instead")
-            recp = recp[0]['id']
-
+        recp = creder.iseaid if recp is None else contactPrefix(hby, recp)
         if recp is None:
             raise ValueError("unable to find recipient")
 
-        iss = self.rgy.reger.cloneTvtAt(creder.said)
+        iss = rgy.reger.cloneTvtAt(creder.said)
 
         iserder = serdering.SerderKERI(raw=bytes(iss))
         seqner = coring.Seqner(sn=iserder.sn)
 
-        serder = self.hby.db.fetchLastSealingEventByEventSeal(creder.sad['i'],
-                                                              seal=dict(i=iserder.pre, s=seqner.snh, d=iserder.said))
-        anc = self.hby.db.cloneEvtMsg(pre=serder.pre, fn=0, dig=serder.said)
+        serder = hby.db.fetchLastSealingEventByEventSeal(creder.sad['i'],
+                                                         seal=dict(i=iserder.pre, s=seqner.snh,
+                                                                   d=iserder.said))
+        anc = hby.db.cloneEvtMsg(pre=serder.pre, fn=0, dig=serder.said)
 
-        exn, atc = ipexGrantExn(hab=self.hab, recp=recp, message=self.message, acdc=acdc, iss=iss, anc=anc,
-                                dt=self.timestamp)
+        exn, atc = ipexGrantExn(hab=hab, recp=recp, message=message, acdc=acdc, iss=iss, anc=anc,
+                                dt=timestamp)
         msg = bytearray(exn.raw)
         msg.extend(atc)
 
-        parsing.Parser(version=Vrsn_1_0).parseOne(ims=bytes(msg), exc=self.exc)
+        parsing.Parser(version=Vrsn_1_0).parseOne(ims=bytes(msg), exc=exc)
 
-        sender = self.hab
-        if isinstance(self.hab, GroupHab):
-            sender = self.hab.mhab
-            wexn, watc = multisigExn(self.hab, exn=msg, version=Vrsn_1_0)
+        sender = hab
+        sendings = []
+        if isinstance(hab, GroupHab):
+            sender = hab.mhab
+            wexn, watc = multisigExn(hab, exn=msg, version=Vrsn_1_0)
 
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+            smids = hab.db.signingMembers(pre=hab.pre)
+            smids.remove(hab.mhab.pre)
 
             for part in smids:  # this goes to other participants
-                postman = StreamPoster(hby=self.hby, hab=self.hab.mhab, recp=part, topic="multisig")
-                postman.send(serder=wexn,
-                             attachment=watc, gvrsn=Vrsn_1_0)
-                doer = doing.DoDoer(doers=postman.deliver())
-                self.extend([doer])
+                postman = StreamPoster.start(hby=hby, hab=hab.mhab, recp=part,
+                                             topic="multisig").proxy()
+                postman.send(serder=wexn, attachment=watc, gvrsn=Vrsn_1_0).get()
+                sendings.append(postman.deliver())
 
-            while not self.exc.complete(said=exn.said):
-                yield self.tock
+            hby.until(lambda: exc.complete(said=exn.said))
 
-        if self.exc.lead(self.hab, said=exn.said):
+        if exc.lead(hab, said=exn.said):
             print(f"Sending message {exn.said} to {recp}")
-            postman = StreamPoster(hby=self.hby, hab=sender, recp=recp, topic="credential")
+            postman = StreamPoster(hby=hby, hab=sender, recp=recp, topic="credential")
 
-            sources = self.rgy.reger.sources(self.hby.db, creder)
-            credentialing.sendArtifacts(self.hby, self.rgy.reger, postman, creder, recp)
+            sources = rgy.reger.sources(hby.db, creder)
+            credentialing.sendArtifacts(hby, rgy.reger, postman, creder, recp)
             for source, atc in sources:
-                credentialing.sendArtifacts(self.hby, self.rgy.reger, postman, source, recp)
+                credentialing.sendArtifacts(hby, rgy.reger, postman, source, recp)
                 postman.send(serder=source, attachment=atc, gvrsn=source.pvrsn)
 
-            atc = exchanging.serializeMessage(self.hby, exn.said, framed=True)
+            atc = exchanging.serializeMessage(hby, exn.said, framed=True)
             del atc[:exn.size]
-            # serializeMessage rebuilds this legacy pathed grant with V1 attachments.
-            postman.send(serder=exn,
-                         attachment=atc, gvrsn=Vrsn_1_0)
+            postman.send(serder=exn, attachment=atc, gvrsn=Vrsn_1_0)
+            postman.deliver()
 
-            doer = doing.DoDoer(doers=postman.deliver())
-            self.extend([doer])
+            print("... grant message sent")
 
-            while not doer.done:
-                yield self.tock
-
-            print(f"... grant message sent")
-            self.remove([doer])
-
-        self.remove(self.toRemove)
+        for sending in sendings:
+            sending.get()

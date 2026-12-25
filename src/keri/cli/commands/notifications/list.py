@@ -7,12 +7,11 @@ keri.kli.commands module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, existingHby
 
-from ....app import HaberyDoer, Notifier
+from ....app import Notifier
 
 
 logger = ogler.getLogger()
@@ -25,65 +24,31 @@ parser.add_argument("--verbose", "-V", help="print JSON of all current events", 
 
 
 def handler(args):
-    """
-    List notifications for an identifier.
+    """ Command line method for listing notifications
 
     Parameters:
-        args(Namespace): arguments object from command line
+        args(Namespace): parse args namespace object
+
     """
-
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    verbose = args.verbose
-
-    notesDoer = NotesDoer(name=name, base=base, alias=alias, bran=bran, verbose=verbose)
-
-    doers = [notesDoer]
-    return doers
+    with existingHby(name=args.name, base=args.base, bran=args.bran) as hby:
+        listNotes(hby, verbose=args.verbose)
 
 
-class NotesDoer(doing.DoDoer):
-    def __init__(self, name, base, alias, bran, verbose):
+def listNotes(hby, verbose=False):
+    """ Wait until there is a notification and then print all of them
 
-        hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.alias = alias
-        self.hby = hby
-        self.verbose = verbose
-        self.notifier = Notifier(hby=self.hby)
+    Parameters:
+        hby (Habery): whose notifications to list
+        verbose (bool): True means print each notification in full
+    """
+    notifier = Notifier(hby=hby)
 
-        doers = [self.hbyDoer, doing.doify(self.readDo)]
+    print("Waiting for notifications...")
+    hby.until(lambda: notifier.noter.notes.cnt() > 0)
 
-        super(NotesDoer, self).__init__(doers=doers)
-
-    def readDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        print("Waiting for notifications...")
-
-        while self.notifier.noter.notes.cnt() == 0:
-            yield self.tock
-
-        for keys, notice in self.notifier.noter.notes.getTopItemIter():
-            if self.verbose:
-                print(keys)
-                print(json.dumps(notice.pad, indent=4))
-            else:
-                print(keys, notice.attrs.get('r', 'no route'))
-
-        self.remove([self.hbyDoer,])
-        return
+    for keys, notice in notifier.noter.notes.getTopItemIter():
+        if verbose:
+            print(keys)
+            print(json.dumps(notice.pad, indent=4))
+        else:
+            print(keys, notice.attrs.get('r', 'no route'))

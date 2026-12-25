@@ -5,4 +5,4 @@ keri.app.cli.commands.exn Package
 
 """
 
-from .send import SendDoer
+from .send import sendExn

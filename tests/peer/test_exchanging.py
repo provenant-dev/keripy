@@ -1328,7 +1328,7 @@ def test_v2_multisig_incept_escrow_replay_then_rotation_anchors_in_kel(mockHelpi
         prefixer = Prefixer(qb64=ghab1.pre)
         inceptNumber = Number(sn=0)
         inceptDiger = Diger(qb64=icpSerder.said)
-        counselor.start(ghab=ghab1, prefixer=prefixer, number=inceptNumber, diger=inceptDiger)
+        counselor.counsel(ghab=ghab1, prefixer=prefixer, number=inceptNumber, diger=inceptDiger)
 
         # Rotate the remote member AID before it sends its matching EXN
         # forcing the outer /multisig/icp exchange into exchanger escrow
@@ -1427,7 +1427,7 @@ def test_v2_multisig_incept_escrow_replay_then_rotation_anchors_in_kel(mockHelpi
         # Start counselor tracking for the inner group rotation event
         rotNumber = Number(sn=1)
         rotDiger = Diger(qb64=rotSerder.said)
-        counselor.start(ghab=ghab1, prefixer=prefixer, number=rotNumber, diger=rotDiger)
+        counselor.counsel(ghab=ghab1, prefixer=prefixer, number=rotNumber, diger=rotDiger)
 
         # Have the remote participant add its own signature to the same agreed child rotation.
         # This mirrors the existing partial-group-rotation tests: the remote side contributes

@@ -8,16 +8,15 @@ import argparse
 import json
 from ordered_set import OrderedSet as oset
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 from prettytable import PrettyTable
 
-from ...common import Parsery, setupHby, printIdentifier, parseVersion
+from ...common import (Parsery, setupHby, printIdentifier, parseVersion, closing, delivered,
+                       propose)
 
 from ....kering import (TraitCodex, ConfigurationError,
                         Kinds, MissingAnchorError, Version, Vrsn_1_0)
-from ....app import (HaberyDoer, MailboxDirector, WitnessInquisitor,
-                     Notifier, Multiplexor, Counselor, Organizer, Poster,
+from ....app import (MailboxDirector, Notifier, Multiplexor, Counselor, Organizer, Poster,
                      multisigInceptExn, multisigInteractExn, multisigRotateExn,
                      multisigRpyExn, multisigRegistryInceptExn, multisigIssueExn,
                      multisigRevokeExn)
@@ -29,6 +28,8 @@ from ....core import (Prefixer, Number, Diger, Tholder,
 
 from ....peer import Exchanger, cloneMessage
 from ....vdr import Verifier, Regery, Credentialer, Registrar
+from ....acting import Sweeper
+from ....vdr.credentialing import credentialed, registered
 
 
 logger = ogler.getLogger()
@@ -48,95 +49,63 @@ def join(args):
         args(Namespace): parsed arguments namespace object
 
     """
-    name = args.name
-    base = args.base
-    bran = args.bran
-    auto = args.auto
-    group = args.group
-    version = args.version
-
-    joinDoer = JoinDoer(name=name, base=base, bran=bran, group=group, auto=auto, version=version)
-
-    doers = [joinDoer]
-    return doers
+    hby = setupHby(name=args.name, base=args.base, bran=args.bran, version=args.version)
+    rgy = Regery(hby=hby, name=args.name, base=args.base)
+    with closing(hby, rgy):
+        Joiner(hby, rgy, group=args.group, auto=args.auto, version=args.version).join()
 
 
-class JoinDoer(doing.DoDoer):
-    """ Doist doer capable of polling for group multisig events and prompting user for action
+class Joiner:
+    """ Prompts user for each proposed event of a group and takes part in those that
+    the user approves
 
     """
 
-    def __init__(self, name, base, bran, group, auto=False, version=None):
-        """ Create doer for polling for group multisig events and either approve automatically or prompt user
+    def __init__(self, hby, rgy, group=None, auto=False, version=None):
+        """ Start the actors that take part
 
         Parameters:
-            name (str): database environment name
-            base (str): database directory prefix
-            bran (str): passcode to unlock keystore
-            group (str): human-readable name for the multisig identifier prefix
+            hby (Habery): with the local member
+            rgy (Regery): for registry events and credentials
+            group (str|None): human-readable name for the multisig identifier prefix
             auto (bool): non-interactively auto approve any inception, rotation, interaction, or other event
                          while using the default group of "default-group"
+            version (Versionage|None): protocol version of messages
         """
+        self.hby = hby
+        self.rgy = rgy
         self.group = group
-        self.version = version
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.witq = WitnessInquisitor(hby=self.hby)
-        self.org = Organizer(hby=self.hby)
-        self.notifier = Notifier(hby=self.hby)
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.rvy = Revery(db=self.hby.db,  lax=True)
-        self.hby.kvy.registerReplyRoutes(self.rvy.rtr)
-        parser_kwa = dict()
-        if self.version is not None:
-            parser_kwa["version"] = self.version
-
-        self.psr = Parser(kvy=self.hby.kvy, tvy=self.rgy.tvy,
-                          rvy=self.rvy, vry=self.verifier, exc=self.exc,
-                          **parser_kwa)
-
-        mux = Multiplexor(hby=self.hby, notifier=self.notifier)
-        self.mux = mux
-        loadHandlers(exc=self.exc, mux=mux)
-        self.counselor = Counselor(hby=self.hby, version=self.version, kind=Kinds.json)
-
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
-        self.credentialer = Credentialer(hby=self.hby, rgy=self.rgy, registrar=self.registrar,
-                                         verifier=self.verifier)
-
-        kwa = dict(version=self.version, gvrsn=self.version, kind=Kinds.json) if self.version is not None else {}
-        self.mbx = MailboxDirector(hby=self.hby, exc=self.exc, topics=['/receipt', '/multisig', '/replay',
-                                                                       '/delegate'],
-                                   **kwa)
-        self.postman = Poster(hby=self.hby, version=self.version, kind=Kinds.json)
-
-        doers = [self.hbyDoer, self.witq,  self.mbx, self.counselor, self.registrar, self.credentialer, self.postman]
-        self.toRemove = list(doers)
-        doers.extend([doing.doify(self.joinDo)])
         self.auto = auto
-        super(JoinDoer, self).__init__(doers=doers)
+        self.version = version
+        self.sweeper = None
 
-    def joinDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
+        self.org = Organizer(hby=hby)
+        self.notifier = Notifier(hby=hby)
+        self.exc = Exchanger(hby=hby, handlers=[])
+        self.verifier = Verifier(hby=hby, reger=rgy.reger)
+        rvy = Revery(db=hby.db, lax=True)
+        hby.kvy.registerReplyRoutes(rvy.rtr)
 
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+        self.psr = Parser(kvy=hby.kvy, tvy=rgy.tvy, rvy=rvy, vry=self.verifier, exc=self.exc,
+                          **(dict(version=version) if version is not None else {}))
 
+        self.mux = Multiplexor(hby=hby, notifier=self.notifier)
+        loadHandlers(exc=self.exc, mux=self.mux)
+        self.counselor = Counselor.start(hby=hby, version=version, kind=Kinds.json).proxy()
+        self.registrar = Registrar.start(hby=hby, rgy=rgy, counselor=self.counselor).proxy()
+        self.credentialer = Credentialer.start(hby=hby, rgy=rgy, registrar=self.registrar,
+                                               verifier=self.verifier).proxy()
+
+        kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
+        MailboxDirector.start(hby=hby, exc=self.exc,
+                              topics=['/receipt', '/multisig', '/replay', '/delegate'], **kwa)
+        self.postman = Poster.start(hby=hby, version=version, kind=Kinds.json).proxy()
+
+    def join(self):
+        """ Wait for proposals and handle those that there are then """
         print("Waiting for group multisig events...")
 
-        while self.notifier.noter.notes.cnt() == 0:
-            yield self.tock
+        self.hby.until(lambda: self.notifier.noter.notes.cnt() > 0)
 
         for keys, notice in self.notifier.noter.notes.getTopItemIter():
             attrs = notice.attrs
@@ -144,19 +113,19 @@ class JoinDoer(doing.DoDoer):
 
             match route:
                 case '/multisig/icp':
-                    done = yield from self.incept(attrs)
+                    done = self.incept(attrs)
                 case '/multisig/ixn':
-                    done = yield from self.interact(attrs)
+                    done = self.interact(attrs)
                 case '/multisig/rot':
-                    done = yield from self.rotate(attrs)
+                    done = self.rotate(attrs)
                 case '/multisig/rpy':
-                    done = yield from self.rpy(attrs)
+                    done = self.rpy(attrs)
                 case '/multisig/vcp':
-                    done = yield from self.vcp(attrs)
+                    done = self.vcp(attrs)
                 case '/multisig/iss':
-                    done = yield from self.iss(attrs)
+                    done = self.iss(attrs)
                 case '/multisig/rev':
-                    done = yield from self.rev(attrs)
+                    done = self.rev(attrs)
                 case _:
                     continue
 
@@ -168,9 +137,22 @@ class JoinDoer(doing.DoDoer):
                 if delete in ("Y", "y"):
                     self.notifier.noter.notes.rem(keys=keys)
 
-            yield self.tock
+    def sweep(self):
+        """ Start processing the escrows of registries and credentials, unless done before """
+        if self.sweeper is None:
+            self.sweeper = Sweeper.start(self.rgy, self.verifier, db=self.hby.db)
 
-        self.remove(self.toRemove)
+    def tell(self, hab, others, exn, atc):
+        """ Send a proposal to other members, as a signaling mechanism, and wait until sent
+
+        Parameters:
+            hab (GroupHab): of the group
+            others (list): qb64 identifier prefixes to send to
+            exn (SerderKERI): exchange message
+            atc (bytes): attachments of exn
+        """
+        delivered(*[self.postman.send(src=hab.mhab.pre, dest=recp, topic="multisig", serder=exn,
+                                      attachment=atc) for recp in others])
 
     def incept(self, attrs):
         """ Join a group multisig inception event
@@ -236,48 +218,39 @@ class JoinDoer(doing.DoDoer):
                     else:
                         break
 
-            try:
-                ghab = self.hby.makeGroupHab(group=group, mhab=mhab,
-                                             smids=smids, rmids=rmids, **inits)
-            except ValueError as e:
+            def step():
+                # one step, so that no proposal of another member gets in between
+                try:
+                    ghab = self.hby.makeGroupHab(group=group, mhab=mhab,
+                                                 smids=smids, rmids=rmids, **inits)
+                except ValueError as e:
+                    return None
+
+                icp = ghab.msgOwnInception(allowPartiallySigned=True,
+                                           gvrsn=self.version if self.version is not None else Version)
+
+                exn, ims = multisigInceptExn(ghab.mhab,
+                                             smids=ghab.smids,
+                                             rmids=ghab.rmids,
+                                             icp=icp,
+                                             version=Vrsn_1_0,
+                                             kind=oicp.kind)
+                propose(self.mux, exn, ims)
+                return ghab, exn, ims
+
+            if (made := self.hby.scribe.perform(step)) is None:
                 return False
-
-            icp = ghab.msgOwnInception(allowPartiallySigned=True,
-                                       gvrsn=self.version if self.version is not None else Version)
-
-            exn, ims = multisigInceptExn(ghab.mhab,
-                                         smids=ghab.smids,
-                                         rmids=ghab.rmids,
-                                         icp=icp,
-                                         version=Vrsn_1_0,
-                                         kind=oicp.kind)
-            local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + ims),
-                                                    framed=True,
-                                                    processive=False)[0]
-            self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                  tsgs=local.tsgs, cigars=local.cigars,
-                                  essrs=local.essrs)
-            self.mux.add(local.serder)
+            ghab, exn, ims = made
             others = list(oset(smids + (rmids or [])))
 
             others.remove(ghab.mhab.pre)
 
-            for recpt in others:  # this goes to other participants only as a signaling mechanism
-                self.postman.send(src=ghab.mhab.pre,
-                                  dest=recpt,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=ims)
-
-                while not self.postman.sent(said=exn.said):
-                    yield self.tock
-
-                self.postman.cues.clear()
+            self.tell(ghab, others, exn, ims)
 
             prefixer = Prefixer(qb64=ghab.pre)
             number = Number(sn=0)
             diger = Diger(qb64=prefixer.qb64)
-            yield from self.startCounselor(ghab, prefixer, number, diger)
+            self.counsel(ghab, prefixer, number, diger)
 
             print()
             printIdentifier(self.hby, ghab.pre)
@@ -322,56 +295,47 @@ class JoinDoer(doing.DoDoer):
 
         if approve:
             event_version = oixn.pvrsn
-            ixn = ghab.interact(data=data, framed=True, version=event_version, gvrsn=event_version)
-            serder = SerderKERI(raw=ixn)
+            def step():
+                # one step, so that no proposal of another member gets in between
+                ixn = ghab.interact(data=data, framed=True, version=event_version, gvrsn=event_version)
+                serder = SerderKERI(raw=ixn)
 
-            ixn = ghab.msgOwnEvent(allowPartiallySigned=True, sn=oixn.sn, framed=True, gvrsn=event_version)
+                ixn = ghab.msgOwnEvent(allowPartiallySigned=True, sn=oixn.sn, framed=True, gvrsn=event_version)
 
-            exn, ims = multisigInteractExn(ghab, aids=ghab.smids, ixn=ixn,
-                                           version=Vrsn_1_0,
-                                           kind=oixn.kind)
-            local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + ims),
-                                                    framed=True,
-                                                    processive=False)[0]
-            self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                  tsgs=local.tsgs, cigars=local.cigars,
-                                  essrs=local.essrs)
-            self.mux.add(local.serder)
+                exn, ims = multisigInteractExn(ghab, aids=ghab.smids, ixn=ixn,
+                                               version=Vrsn_1_0,
+                                               kind=oixn.kind)
+                propose(self.mux, exn, ims)
+                return serder, exn, ims
+
+            serder, exn, ims = self.hby.scribe.perform(step)
             others = list(oset(smids + (rmids or [])))
 
             others.remove(ghab.mhab.pre)
 
-            for recpt in others:  # this goes to other participants only as a signaling mechanism
-                self.postman.send(src=ghab.mhab.pre,
-                                  dest=recpt,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=ims)
-
-                while not self.postman.sent(said=exn.said):
-                    yield self.tock
-
-                self.postman.cues.clear()
+            self.tell(ghab, others, exn, ims)
 
             prefixer = Prefixer(qb64=ghab.pre)
             number = Number(sn=serder.sn)
             diger = Diger(qb64b=serder.saidb)
-            yield from self.startCounselor(ghab, prefixer, number, diger)
+            self.counsel(ghab, prefixer, number, diger)
 
             print()
             printIdentifier(self.hby, ghab.pre)
 
             return True
 
-    def startCounselor(self, hab, prefixer, number, diger):
-        self.counselor.start(prefixer=prefixer, number=number, diger=diger, ghab=hab)
+    def counsel(self, hab, prefixer, number, diger):
+        """ Wait until the other members have signed the event and it is complete
 
-        while True:
-            saider = self.hby.db.cgms.get(keys=(prefixer.qb64, number.qb64))
-            if saider is not None:
-                break
-
-            yield self.tock
+        Parameters:
+            hab (GroupHab): of the group
+            prefixer (Prefixer): of the group identifier
+            number (Number): sequence number of the event
+            diger (Diger): of the event
+        """
+        self.counselor.counsel(prefixer=prefixer, number=number, diger=diger, ghab=hab).get()
+        self.hby.until(lambda: self.hby.db.cgms.get(keys=(prefixer.qb64, number.qb64)))
 
     def showEvent(self, hab, mids, ked):
         print("Participants:")
@@ -458,47 +422,38 @@ class JoinDoer(doing.DoDoer):
 
                 ghab = self.hby.joinGroupHab(pre, group=group, mhab=mhab, smids=smids, rmids=rmids)
 
-            try:
-                ghab.rotate(serder=orot, smids=smids, rmids=rmids, framed=True, gvrsn=orot.pvrsn)
-            except ValueError:
+            def step():
+                # one step, so that no proposal of another member gets in between
+                try:
+                    ghab.rotate(serder=orot, smids=smids, rmids=rmids, framed=True, gvrsn=orot.pvrsn)
+                except ValueError:
+                    return None
+
+                rot = ghab.msgOwnEvent(allowPartiallySigned=True, sn=orot.sn, gvrsn=orot.pvrsn)
+
+                exn, ims = multisigRotateExn(ghab,
+                                             smids=ghab.smids,
+                                             rmids=ghab.rmids,
+                                             rot=rot,
+                                             version=Vrsn_1_0,
+                                             kind=orot.kind)
+                propose(self.mux, exn, ims)
+                return rot, exn, ims
+
+            if (made := self.hby.scribe.perform(step)) is None:
                 return False
-
-            rot = ghab.msgOwnEvent(allowPartiallySigned=True, sn=orot.sn, gvrsn=orot.pvrsn)
-
-            exn, ims = multisigRotateExn(ghab,
-                                         smids=ghab.smids,
-                                         rmids=ghab.rmids,
-                                         rot=rot,
-                                         version=Vrsn_1_0,
-                                         kind=orot.kind)
-            local = Parser(version=exn.pvrsn).parse(ims=bytearray(exn.raw + ims),
-                                                    framed=True,
-                                                    processive=False)[0]
-            self.mux.exc.logEvent(serder=local.serder, pathed=local.ptds,
-                                  tsgs=local.tsgs, cigars=local.cigars,
-                                  essrs=local.essrs)
-            self.mux.add(local.serder)
+            rot, exn, ims = made
             others = list(oset(smids + (rmids or [])))
 
             others.remove(ghab.mhab.pre)
 
-            for recpt in others:  # this goes to other participants only as a signaling mechanism
-                self.postman.send(src=ghab.mhab.pre,
-                                  dest=recpt,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=ims)
-
-                while not self.postman.sent(said=exn.said):
-                    yield self.tock
-
-                self.postman.cues.clear()
+            self.tell(ghab, others, exn, ims)
 
             serder = SerderKERI(raw=rot)
             prefixer = Prefixer(qb64=ghab.pre)
             number = Number(sn=serder.sn)
 
-            yield from self.startCounselor(ghab, prefixer, number, Diger(qb64=serder.said))
+            self.counsel(ghab, prefixer, number, Diger(qb64=serder.said))
 
             print()
             printIdentifier(self.hby, ghab.pre)
@@ -629,20 +584,13 @@ class JoinDoer(doing.DoDoer):
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigRpyExn(ghab=hab, rpy=anc,
-                                          version=Vrsn_1_0,
-                                          kind=rserder.kind)
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+            exn, atc = multisigRpyExn(ghab=hab, rpy=anc,
+                                      version=Vrsn_1_0,
+                                      kind=rserder.kind)
+            self.tell(hab, smids, exn, atc)
 
-            while not hab.loadEndRole(cid=cid, role=role, eid=eid):
-                self.rgy.processEscrows()
-                self.rvy.processEscrowReply()
-                yield self.tock
+            self.sweep()
+            self.hby.until(lambda: hab.loadEndRole(cid=cid, role=role, eid=eid))
 
             print(f"End role authorization added for role {role}")
             return True
@@ -704,30 +652,23 @@ class JoinDoer(doing.DoDoer):
                 pass
 
             self.rgy.makeRegistry(name=registryName, prefix=hab.pre, vcp=vserder)
-            self.registrar.incept(vserder, aserder)
+            self.registrar.incept(vserder, aserder).get()
 
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigRegistryInceptExn(
-                    ghab=hab,
-                    vcp=vserder.raw,
-                    anc=anc,
-                    usage=usage,
-                    version=Vrsn_1_0,
-                    kind=vserder.kind,
-                )
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+            exn, atc = multisigRegistryInceptExn(
+                ghab=hab,
+                vcp=vserder.raw,
+                anc=anc,
+                usage=usage,
+                version=Vrsn_1_0,
+                kind=vserder.kind,
+            )
+            self.tell(hab, smids, exn, atc)
 
-            while not self.registrar.complete(vserder.pre, sn=0):
-                self.rgy.processEscrows()
-                self.verifier.processEscrows()
-                yield self.tock
+            self.sweep()
+            self.hby.until(lambda: registered(self.rgy, vserder.pre, sn=0))
 
             print(f"Registry {vserder.pre} created.")
             return True
@@ -814,31 +755,24 @@ class JoinDoer(doing.DoDoer):
             acdc = bytearray(creder.raw) + pathed["acdc"]
             self.psr.parseOne(ims=bytes(acdc))
 
-            self.credentialer.issue(creder, iserder)
-            self.registrar.issue(creder, iserder, aserder)
+            self.credentialer.issue(creder, iserder).get()
+            self.registrar.issue(creder, iserder, aserder).get()
 
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigIssueExn(
-                    ghab=hab,
-                    acdc=acdc,
-                    iss=iserder.raw,
-                    anc=anc,
-                    version=Vrsn_1_0,
-                    kind=iserder.kind,
-                )
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+            exn, atc = multisigIssueExn(
+                ghab=hab,
+                acdc=acdc,
+                iss=iserder.raw,
+                anc=anc,
+                version=Vrsn_1_0,
+                kind=iserder.kind,
+            )
+            self.tell(hab, smids, exn, atc)
 
-            while not self.credentialer.complete(said=creder.said):
-                self.rgy.processEscrows()
-                self.verifier.processEscrows()
-                yield self.tock
+            self.sweep()
+            self.hby.until(lambda: credentialed(self.rgy, creder.said))
 
             print(f"Credential {creder.said} complete.")
             return True
@@ -920,29 +854,23 @@ class JoinDoer(doing.DoDoer):
             except MissingAnchorError:
                 pass
 
-            self.registrar.revoke(creder, rserder, aserder)
+            self.registrar.revoke(creder, rserder, aserder).get()
 
             smids = hab.db.signingMembers(pre=hab.pre)
             smids.remove(hab.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigRevokeExn(
-                    ghab=hab,
-                    said=creder.said,
-                    rev=rserder.raw,
-                    anc=anc,
-                    version=Vrsn_1_0,
-                    kind=rserder.kind,
-                )
-                self.postman.send(src=hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+            exn, atc = multisigRevokeExn(
+                ghab=hab,
+                said=creder.said,
+                rev=rserder.raw,
+                anc=anc,
+                version=Vrsn_1_0,
+                kind=rserder.kind,
+            )
+            self.tell(hab, smids, exn, atc)
 
-            while not self.registrar.complete(creder.said, sn=1):
-                self.rgy.processEscrows()
-                yield self.tock
+            self.sweep()
+            self.hby.until(lambda: registered(self.rgy, creder.said, sn=1))
 
             print(f"Credential {creder.said} revoked.")
             # Same resolution for the issuee this revocation is streamed to (#1529).
@@ -958,13 +886,9 @@ class JoinDoer(doing.DoDoer):
                     atc = msg[serder.size:]
                     msgs.append((serder, atc))
 
-                for (serder, atc) in msgs:
-                    self.postman.send(src=hab.mhab.pre, dest=recp, topic="credential", serder=serder,
-                                      attachment=atc)
-
-                last = msgs[-1][0]
-                while not self.postman.sent(said=last.said):
-                    yield self.tock
+                delivered(*[self.postman.send(src=hab.mhab.pre, dest=recp, topic="credential",
+                                              serder=serder, attachment=atc)
+                            for (serder, atc) in msgs])
 
             return True
 

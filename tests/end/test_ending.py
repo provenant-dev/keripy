@@ -10,12 +10,14 @@ import platform
 
 import falcon
 from falcon import testing
-from hio.base import tyming, doing
-from hio.help import Hict, ogler
+from concurrent.futures import ThreadPoolExecutor
+from urllib.request import urlopen
+
+from tests.crewing import crewing, refused
 
 from keri.kering import Roles, Schemes, Kinds, Ilks, Vrsn_1_0
 
-from keri.help import helping
+from keri.help import Hict, helping, ogler
 from keri.core import Salter, SerderKERI, dumps
 from keri.app import openHby, openHab
 from keri.end import (Signage, Mimes, KeriMimes,
@@ -233,11 +235,9 @@ def test_get_static_sink():
     Test GET to static files
     Uses falcon TestClient
     """
-    # must do it here to inject into Falcon endpoint resource instances
-    tymist = tyming.Tymist(tyme=0.0)
 
     myapp = falcon.App()  # falcon.App instances are callable WSGI apps
-    loadEnds(myapp, hby=None, tymth=tymist.tymen(), static=True)
+    loadEnds(myapp, hby=None, static=True)
 
     client = testing.TestClient(app=myapp)
 
@@ -334,11 +334,9 @@ def test_seid_api():
                  version=Vrsn_1_0) as hby:
         hab = hby.makeHab(name=name, version=Vrsn_1_0, kind=Kinds.json)
         # hab = setupTestHab(name='zoe')
-        # must do it here to inject into Falcon endpoint resource instances
-        tymist = tyming.Tymist(tyme=0.0)
 
         app = falcon.App()  # falcon.App instances are callable WSGI apps
-        loadEnds(app, tymth=tymist.tymen(), hby=hby)
+        loadEnds(app, hby=hby)
 
         client = testing.TestClient(app=app)
 
@@ -405,11 +403,9 @@ def test_get_admin():
         hab = hby.makeHab(name=name, version=Vrsn_1_0, kind=Kinds.json)
         # hab = setupTestHab(name='zoe')
 
-    # must do it here to inject into Falcon endpoint resource instances
-    tymist = tyming.Tymist(tyme=0.0)
 
     myapp = falcon.App()  # falcon.App instances are callable WSGI apps
-    loadEnds(myapp, tymth=tymist.tymen(), hby=hby)
+    loadEnds(myapp, hby=hby)
 
     client = testing.TestClient(app=myapp)
 
@@ -441,11 +437,9 @@ def test_get_oobi():
                                       version=Vrsn_1_0, kind=Kinds.json, gvrsn=Vrsn_1_0))
         hab.psr.parse(ims=msgs)
 
-        # must do it here to inject into Falcon endpoint resource instances
-        tymist = tyming.Tymist(tyme=0.0)
 
         app = falcon.App()  # falcon.App instances are callable WSGI apps
-        loadEnds(app, tymth=tymist.tymen(), hby=hby, default=hab.pre)
+        loadEnds(app, hby=hby, default=hab.pre)
 
         client = testing.TestClient(app=app)
 
@@ -475,11 +469,9 @@ def test_get_oobi():
                                       version=Vrsn_1_0, kind=Kinds.json, gvrsn=Vrsn_1_0))
         hab.psr.parse(ims=msgs)
 
-        # must do it here to inject into Falcon endpoint resource instances
-        tymist = tyming.Tymist(tyme=0.0)
 
         app = falcon.App()  # falcon.App instances are callable WSGI apps
-        loadEnds(app, tymth=tymist.tymen(), hby=hby, default=hab.pre)
+        loadEnds(app, hby=hby, default=hab.pre)
 
         client = testing.TestClient(app=app)
 
@@ -595,26 +587,19 @@ def test_siginput(mockHelpingNowUTC):
         assert hab.kever.verfers[0].verify(sig=cig.raw, ser=ser) is True
 
 
-def test_end_demo():
+def test_end_demo(unused_tcp_port):
     """
     Run with rest api client like Paw or PostMan
     """
-    webPort = 8089
-    # help.ogler.resetLevel(level=logging.DEBUG, globally=True)
+    webPort = unused_tcp_port
     logger.setLevel(logging.INFO)
 
-    logger.info("\nWeb Server on port %s.\n\n", webPort)
+    with crewing() as crew, ThreadPoolExecutor(max_workers=1) as pool:
+        crew.web(name="Test ReST Server", temp=True, webPort=webPort)
 
-    # must do it here to inject into Falcon endpoint resource instances
-    doist = doing.Doist()
+        asking = pool.submit(urlopen, f"http://127.0.0.1:{webPort}/admin", timeout=crew.timeout)
+        crew.wait(asking.done, what="answer over HTTP")
+        with asking.result() as rep:
+            assert rep.status == 200
 
-    doers = setup(name="Test ReST Server",
-                  temp=True,
-                  webPort=webPort,
-                  tymth=doist.tymen())
-
-    logger.info("\nWeb Server on port %s.\n\n", webPort)
-
-    doist.do(doers=doers, limit=1)
-
-    logger.error("\nWeb Server shutdown on port %s.\n\n", webPort)
+    assert refused(webPort)

@@ -5,11 +5,10 @@ keri.kli.commands.migrate.list module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 from prettytable import PrettyTable
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, setupHby, closing
 
 
 logger = ogler.getLogger()
@@ -22,8 +21,7 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    lister = ListDoer(args)
-    return [lister]
+    listMigrations(args)
 
 
 parser = argparse.ArgumentParser(description='Lists the local LMDB migrations and their completion status', 
@@ -32,24 +30,16 @@ parser.set_defaults(handler=handler)
 parser.add_argument('--temp', '-t', help='create a temporary keystore, used for testing', default=False)
 
 
-class ListDoer(doing.Doer):
+def listMigrations(args):
+    """ Print a table of migrations and when they were done """
+    tab = PrettyTable()
+    tab.field_names = ["Num", "Name", "Date Completed"]
+    tab.align["Name"] = "l"
 
-    def __init__(self, args):
-        self.args = args
-        super(ListDoer, self).__init__()
-
-    def recur(self, tyme):
-        tab = PrettyTable()
-        tab.field_names = ["Num", "Name", "Date Completed"]
-        tab.align["Name"] = "l"
-
-        hby = setupHby(name=self.args.name, base=self.args.base,
-                                bran=self.args.bran, temp=self.args.temp)
-
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran, temp=args.temp)) as hby:
         for idx, (name, dater) in enumerate(hby.db.complete()):
             print(name, dater)
             date = dater.datetime.strftime("%Y-%m-%d %H:%M") if dater is not None else "Not Run"
             tab.add_row((f"{idx + 1}", f"{name}", date))
 
-        print(tab)
-        return True
+    print(tab)

@@ -5,7 +5,7 @@ tests delegation primaily from keri.core.eventing
 """
 import os
 
-from hio.help import ogler
+from keri.help import ogler
 
 from keri.kering import Vrsn_1_0, Vrsn_2_0, Kinds
 from keri.core import (Number, Seqner, Diger, Kevery,

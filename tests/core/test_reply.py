@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-from hio.help import ogler
+from keri.help import ogler
 
 
 from keri.kering import Vrsn_1_0, Roles, Schemes, Kinds

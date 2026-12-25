@@ -8,8 +8,7 @@ keri.kli.commands.escrow module
 import argparse
 import json
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby, Parsery
 
@@ -32,14 +31,10 @@ parser.add_argument(
 
 def handler(args):
     """Command line escrow handler"""
-    kwa = dict(args=args)
-    return [doing.doify(escrows, **kwa)]
+    escrows(args)
 
 
-def escrows(tymth, tock=0.0, **opts):
-    _ = yield tock
-
-    args = opts["args"]
+def escrows(args):
     name = args.name
     base = args.base
     bran = args.bran

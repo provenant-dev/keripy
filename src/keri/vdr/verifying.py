@@ -10,7 +10,8 @@ import logging
 from collections import namedtuple
 from typing import Type
 
-from hio.help import decking, ogler
+from ..acting import owned
+from ..help import decking, ogler
 
 from ..kering import (Ilks, MissingChainError,
                       MissingRegistryError, MissingSchemaError,
@@ -123,8 +124,10 @@ class Verifier:
         """
         self.hby = hby
         self.reger = reger if reger is not None else Reger(name=self.hby.name, temp=self.hby.temp)
-        self.creds = creds if creds is not None else decking.Deck()  # subclass of deque
-        self.cues = cues if cues is not None else decking.Deck()  # subclass of deque
+        if self.reger.master is None:
+            self.reger.master = self.hby.db
+        self.creds = creds if creds is not None else decking.Cues()  # subclass of deque
+        self.cues = cues if cues is not None else decking.Cues()  # subclass of deque
         self.CredentialExpiry = expiry
 
         self.inited = False
@@ -134,6 +137,12 @@ class Verifier:
 
         if self.hby.inited:
             self.setup()
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.reger, "scribe", None)
+
 
     def setup(self):
         """ Delayed initialization of instance by createing .tvy and .psr.
@@ -154,6 +163,7 @@ class Verifier:
         """
         return self.reger.tevers
 
+    @owned
     def processMessages(self, creds=None):
         """ Process message dicts in msgs or if msgs is None in .msgs
 
@@ -168,6 +178,7 @@ class Verifier:
             self.processCredential(**creds.pull())
 
 
+    @owned
     def processCredential(self, creder, prefixer, seqner, saider, **kwa):
         """ Credential data and signature(s) verification
 
@@ -628,6 +639,7 @@ class Verifier:
                                   f"{where} of credential {creder.said}; expected "
                                   f"one of {self.MAryOps}")
 
+    @owned
     def processACDC(self, **kwa):
         """Alias of .processCredential with Parser compatible call signature
 
@@ -644,6 +656,7 @@ class Verifier:
         self.processCredential(**kwa)
 
 
+    @owned
     def escrowMRE(self, creder, prefixer, seqner, saider):
         """ Missing Registry Escrow
 
@@ -659,6 +672,7 @@ class Verifier:
         self.reger.logCred(creder, prefixer, seqner, saider)
         return self.reger.mre.put(keys=key, val=Dater())
 
+    @owned
     def escrowMCE(self, creder, prefixer, seqner, saider):
         """ Missing Chain Escrow
 
@@ -674,6 +688,7 @@ class Verifier:
         self.reger.logCred(creder, prefixer, seqner, saider)
         return self.reger.mce.put(keys=key, val=Dater())
 
+    @owned
     def escrowMSE(self, creder, prefixer, seqner, saider):
         """
         Missing Credential Schema Escrow
@@ -691,6 +706,7 @@ class Verifier:
         self.reger.logCred(creder, prefixer, seqner, saider)
         return self.reger.mse.put(keys=key, val=Dater())
 
+    @owned
     def processEscrows(self):
         """ Process all escrows once each
 
@@ -745,6 +761,7 @@ class Verifier:
                 logger.info("Verifier: unescrow succeeded in valid group op: creder=%s", creder.said)
                 logger.debug(f"#vent=\n%s\n", creder.pretty())
 
+    @owned
     def saveCredential(self, creder, prefixer, seqner, saider):
         """ Write the credential and associated indicies to the database
 

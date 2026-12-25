@@ -1,17 +1,16 @@
 import argparse
+import sys
 import json
 from typing import Optional
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import existing
+from ...common import closing, contactPrefix, flush, setupHby
 from ...common.parsing import Parsery
 
 from ....kering import ConfigurationError, Vrsn_1_0
 
-from ....app import (MailboxDirector, HaberyDoer, GroupHab, Counselor,
-                     Multiplexor, Organizer, Poster, Notifier,
+from ....app import (MailboxDirector, GroupHab, Counselor, Multiplexor, Poster, Notifier,
                      serialize, multisigIssueExn)
 from ....app.grouping import loadHandlers
 
@@ -21,6 +20,8 @@ from ....core import (Prefixer, Number, Diger, SealEvent,
 from ....help import helping
 from ....peer import Exchanger
 from ....vdr import Regery, Registrar, Credentialer, Verifier
+from ....acting import Sweeper
+from ....vdr.credentialing import credentialed
 
 
 logger = ogler.getLogger()
@@ -97,138 +98,101 @@ def issueCredential(args):
     else:
         raise ConfigurationError("credential or data supplied must be value JSON to issue in a credential")
 
-    issueDoer = CredentialIssuer(name=name,
-                                 alias=args.alias,
-                                 base=args.base,
-                                 bran=args.bran,
-                                 registryName=args.registry_name,
-                                 schema=args.schema,
-                                 recipient=args.recipient,
-                                 data=data,
-                                 edges=edges,
-                                 rules=rules,
-                                 credential=credential,
-                                 timestamp=args.time,
-                                 private=args.private,
-                                 private_credential_nonce=args.private_credential_nonce,
-                                 private_subject_nonce=args.private_subject_nonce,
-                                 )
-
-    doers = [issueDoer]
-    return doers
+    issue(name=name,
+          alias=args.alias,
+          base=args.base,
+          bran=args.bran,
+          registryName=args.registry_name,
+          schema=args.schema,
+          recipient=args.recipient,
+          data=data,
+          edges=edges,
+          rules=rules,
+          credential=credential,
+          timestamp=args.time,
+          private=args.private,
+          private_credential_nonce=args.private_credential_nonce,
+          private_subject_nonce=args.private_subject_nonce)
 
 
-class CredentialIssuer(doing.DoDoer):
+def issue(name, alias, base, bran, registryName=None, schema=None, edges=None, recipient=None,
+          data=None, rules=None, credential=None, timestamp=None, private: bool = False,
+          private_credential_nonce: Optional[str] = None,
+          private_subject_nonce: Optional[str] = None):
+    """ Create a credential, or take one that is given, anchor its issuance and wait until
+    that is complete
+
+    Parameters:
+        name (str): name of the keystore
+        alias (str): of the local identifier that issues
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        registryName (str): local name of the registry to issue from
+        schema (str): qb64 SAID of the schema
+        edges (dict|None): edge section
+        recipient (str|None): contact alias or qb64 identifier prefix of the issuee
+        data (dict|None): credential data
+        rules (dict|None): rule section
+        credential (dict|None): full credential to issue when joining a multisig issuance
+        timestamp (str|None): ISO 8601 datetime of issuance. None means now
+        private (bool): apply nonce used for privacy preserving ACDC
+        private_credential_nonce (Optional[str]): nonce used for privacy vc
+        private_subject_nonce (Optional[str]): nonce used for subject
+
     """
-    Credential issuer DoDoer
+    if schema is not None and schema == "":
+        raise ConfigurationError("--schema value must not be empty.  Provide a valid qb64 SAID.")
 
-    """
-
-    def __init__(self, name, alias, base, bran, registryName=None, schema=None, edges=None, recipient=None, data=None,
-                 rules=None, credential=None, timestamp=None, private:bool=False, private_credential_nonce:Optional[str]=None,
-                 private_subject_nonce:Optional[str]=None,):
-        """ Create DoDoer for issuing a credential and managing the processes needed to complete issuance
-
-        Parameters:
-            name:
-             registryName:
-             schema:
-             edges:
-             recipient:
-             data: (dict) credential data dict
-             credential: (dict) full credential to issue when joining a multisig issuance
-             out (str): Filename for credential output
-             private (bool): apply nonce used for privacy preserving ACDC
-             private_credential_nonce (Optional[str]): nonce used for privacy vc
-             private_subject_nonce (Optional[str]): nonce used for subject
-
-        """
-        if schema is not None and schema == "":
-            raise ConfigurationError("--schema value must not be empty.  Provide a valid qb64 SAID.")
-
-        self.name = name
-        self.registryName = registryName
-        self.timestamp = timestamp
-        self.hby = existing.setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        if self.hab is None:
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
+        issuer = hby.habByName(alias)
+        if issuer is None:
             raise ValueError(f"invalid alias {alias}")
 
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        self.counselor = Counselor(hby=self.hby)
-        self.registrar = Registrar(hby=self.hby, rgy=self.rgy, counselor=self.counselor)
-        self.org = Organizer(hby=self.hby)
-        self.postman = Poster(hby=self.hby)
-        notifier = Notifier(self.hby)
-        mux = Multiplexor(self.hby, notifier=notifier)
-        exc = Exchanger(hby=self.hby, handlers=[])
+        counselor = Counselor.start(hby=hby).proxy()
+        registrar = Registrar.start(hby=hby, rgy=rgy, counselor=counselor).proxy()
+        postman = Poster.start(hby=hby).proxy()
+
+        mux = Multiplexor(hby, notifier=Notifier(hby))
+        exc = Exchanger(hby=hby, handlers=[])
         loadHandlers(exc, mux)
 
-        self.verifier = Verifier(hby=self.hby, reger=self.rgy.reger)
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/credential"],
-                              verifier=self.verifier, exc=exc)
-        self.credentialer = Credentialer(hby=self.hby, rgy=self.rgy, registrar=self.registrar,
-                                                       verifier=self.verifier)
+        verifier = Verifier(hby=hby, reger=rgy.reger)
+        MailboxDirector.start(hby=hby, topics=["/receipt", "/multisig", "/credential"],
+                              verifier=verifier, exc=exc)
+        credentialer = Credentialer.start(hby=hby, rgy=rgy, registrar=registrar,
+                                          verifier=verifier).proxy()
 
         try:
             if credential is None:
-                if recipient is None:
-                    recp = None
-                elif recipient in self.hby.kevers:
-                    recp = recipient
-                else:
-                    recp = self.org.findExact("alias", recipient)
-                    if len(recp) == 0:
-                        raise ValueError(f"no contact found with alias {recipient!r}")
-                    if len(recp) > 1:
-                        raise ValueError(f"multiple contacts match alias {recipient!r}, use prefix instead")
-                    recp = recp[0]['id']
+                recp = contactPrefix(hby, recipient) if recipient is not None else None
 
-                if self.timestamp is not None:
-                    data["dt"] = self.timestamp
+                if timestamp is not None:
+                    data["dt"] = timestamp
 
-                self.creder = self.credentialer.create(regname=registryName,
-                                                       recp=recp,
-                                                       schema=schema,
-                                                       source=edges,
-                                                       rules=rules,
-                                                       data=data,
-                                                       private=private,
-                                                       private_credential_nonce=private_credential_nonce,
-                                                       private_subject_nonce=private_subject_nonce)
+                creder = credentialer.create(regname=registryName,
+                                             recp=recp,
+                                             schema=schema,
+                                             source=edges,
+                                             rules=rules,
+                                             data=data,
+                                             private=private,
+                                             private_credential_nonce=private_credential_nonce,
+                                             private_subject_nonce=private_subject_nonce).get()
             else:
-                self.creder = SerderACDC(sad=credential) # proving.Creder(ked=credential)
-                self.credentialer.validate(creder=self.creder)
+                creder = SerderACDC(sad=credential)
+                credentialer.validate(creder=creder).get()
 
         except ConfigurationError as e:
             print(f"error issuing credential {e}")
-            return
+            sys.exit(-1)
 
-        doers = [self.hbyDoer, mbx, self.counselor, self.registrar, self.credentialer, self.postman]
-        self.toRemove = list(doers)
-
-        doers.extend([doing.doify(self.createDo)])
-        super(CredentialIssuer, self).__init__(doers=doers)
-
-    def createDo(self, tymth, tock=0.0, **kwa):
-        """  Issue Credential doer method
-
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                 Tymist instance. Calling tymth() returns associated Tymist .tyme.
-             tock (float): injected initial tock value
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        registry = self.rgy.registryByName(self.registryName)
+        registry = rgy.registryByName(registryName)
         hab = registry.hab
 
-        dt = self.creder.attrib["dt"] if "dt" in self.creder.attrib else helping.nowIso8601()
-        iserder = registry.issue(said=self.creder.said, dt=dt)
+        dt = creder.attrib["dt"] if "dt" in creder.attrib else helping.nowIso8601()
+        iserder = registry.issue(said=creder.said, dt=dt)
 
         rseal = SealEvent(iserder.pre, iserder.snh, iserder.said)
         rseal = dict(i=rseal.i, s=rseal.s, d=rseal.d)
@@ -240,29 +204,26 @@ class CredentialIssuer(doing.DoDoer):
             anc = hab.interact(data=[rseal], framed=True)
 
         aserder = SerderKERI(raw=anc)
-        self.credentialer.issue(self.creder, iserder)
-        self.registrar.issue(self.creder, iserder, aserder)
+        credentialer.issue(creder, iserder).get()
+        registrar.issue(creder, iserder, aserder).get()
 
-        acdc = serialize(self.creder, Prefixer(qb64=iserder.pre),
+        acdc = serialize(creder, Prefixer(qb64=iserder.pre),
                          Number(num=iserder.sn, code=NumDex.Huge),
                          Diger(qb64=iserder.said))
 
-        if isinstance(self.hab, GroupHab):
-            smids = self.hab.db.signingMembers(pre=self.hab.pre)
-            smids.remove(self.hab.mhab.pre)
+        sendings = []
+        if isinstance(issuer, GroupHab):
+            smids = issuer.db.signingMembers(pre=issuer.pre)
+            smids.remove(issuer.mhab.pre)
 
-            for recp in smids:  # this goes to other participants only as a signaling mechanism
-                exn, atc = multisigIssueExn(ghab=self.hab, acdc=acdc, iss=iserder.raw, anc=anc,
-                                            version=Vrsn_1_0)
-                self.postman.send(src=self.hab.mhab.pre,
-                                  dest=recp,
-                                  topic="multisig",
-                                  serder=exn,
-                                  attachment=atc)
+            exn, atc = multisigIssueExn(ghab=issuer, acdc=acdc, iss=iserder.raw, anc=anc,
+                                        version=Vrsn_1_0)
+            # this goes to other participants only as a signaling mechanism
+            sendings = [postman.send(src=issuer.mhab.pre, dest=recp, topic="multisig",
+                                     serder=exn, attachment=atc) for recp in smids]
 
-        while not self.credentialer.complete(said=self.creder.said):
-            self.rgy.processEscrows()
-            yield self.tock
+        Sweeper.start(rgy, db=hby.db)
+        hby.until(lambda: credentialed(rgy, creder.said))
+        flush(*sendings)
 
-        print(f"{self.creder.said} has been created.")
-        self.remove(self.toRemove)
+        print(f"{creder.said} has been created.")

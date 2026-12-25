@@ -7,4 +7,4 @@ from .protocoling import (Ipex, IpexHandler, ipexApplyExn,
                           ipexAgreeExn, ipexGrantExn, ipexAdmitExn,
                           ipexSpurnExn, loadHandlers, ipexOfferExn)
 from .proving import credential
-from .walleting import Wallet, WalletDoer
+from .walleting import Wallet, WalletActor

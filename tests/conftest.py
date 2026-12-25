@@ -11,11 +11,8 @@ import shutil
 import socket
 
 import lmdb
-import multicommand
 
 import pytest
-
-from hio.base import doing
 
 from keri import help, Schemes, Roles
 from keri.kering import Vrsn_1_0, Version, Kinds
@@ -23,7 +20,7 @@ from keri.core import scheming, coring, routing, eventing, parsing, signing
 from keri.help import helping
 from keri.recording import EndpointRecord, LocationRecord
 
-from keri.cli import commands
+from tests.crewing import sweepActors
 
 import datetime
 
@@ -529,40 +526,9 @@ def helpers():
     return Helpers
 
 
-class CommandDoer(doing.DoDoer):
-    """
-    DoDoer for running a single command-line command by initializing
-    the doers for that command and executing them until they complete.
-
-    """
-
-    def __init__(self, command, **kwa):
-        self.command = command
-        super(CommandDoer, self).__init__(doers=[doing.doify(self.cmdDo)], **kwa)
-
-    def cmdDo(self, tymth, tock=0.0):
-        """  Execute single command from .command by parsing and executing the resulting doers """
-
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        parser = multicommand.create_parser(commands)
-        args = parser.parse_args(self.command)
-        assert args.handler is not None
-        doers = args.handler(args)
-
-        self.extend(doers)
-
-        while True:
-            done = True
-            for doer in doers:
-                if not doer.done:
-                    done = False
-
-            if done:
-                break
-            yield self.tock
-
-        return True
+@pytest.fixture(autouse=True)
+def noActorsLeft():
+    """Fail a test that leaves an actor running"""
+    yield
+    strays = sweepActors()
+    assert not strays, f"actors left running: {strays}"

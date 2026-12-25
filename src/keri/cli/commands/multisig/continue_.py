@@ -6,10 +6,9 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby, printIdentifier, parseVersion
+from ...common import Parsery, setupHby, printIdentifier, parseVersion, closing, flush
 
 from ....app import (GroupHab, MailboxDirector,
                      Counselor, WitnessInquisitor)
@@ -28,56 +27,51 @@ parser.add_argument('--version', default=None, required=False, type=parseVersion
 
 
 def handler(args):
-    kever = ContinueDoer(name=args.name, base=args.base, bran=args.bran, alias=args.alias, version=args.version)
-    return [kever]
+    """
+    Wait for the approval of the last delegated event of a group identifier
+
+    Parameters:
+        args(Namespace): arguments object from command line
+    """
+    resume(name=args.name, base=args.base, bran=args.bran, alias=args.alias, version=args.version)
 
 
-class ContinueDoer(doing.DoDoer):
-    """ DoDoer running the doers for recovering pending multisig events. """
+def resume(name, base, bran, alias, version=None):
+    """ Query for the anchor of an escrowed group event and wait until the event is complete
 
-    def __init__(self, name, base, bran, alias, version=None):
-        self.alias = alias
-        self.version = version
-        self.kind = Kinds.json
-        self.hby = setupHby(name=name, base=base, bran=bran, version=self.version)
-        self.counselor = Counselor(hby=self.hby, version=version, kind=Kinds.json)
-        self.witq = WitnessInquisitor(hby=self.hby)
-        kwa = dict(version=version, gvrsn=version, kind=self.kind) if version is not None else {}
-        self.mbx = MailboxDirector(hby=self.hby,
-                                   topics=["/receipt", "/replay", "/multisig", "/credential", "/delegate",
-                                           "/challenge", "/oobi"],
-                                   **kwa)
-        doers = [self.mbx, self.counselor, self.witq, doing.doify(self.recover)]
-        super(ContinueDoer, self).__init__(doers=doers)
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        alias (str): of the group identifier
+        version (Versionage|None): protocol version of messages
+    """
+    kwa = dict(version=version, gvrsn=version, kind=Kinds.json) if version is not None else {}
 
-    def recover(self, tymth, tock=0.0, **opts):
-        """ Command line status handler
+    with closing(setupHby(name=name, base=base, bran=bran, version=version)) as hby:
+        Counselor.start(hby=hby, version=version, kind=Kinds.json)
+        witq = WitnessInquisitor.start(hby=hby).proxy()
+        MailboxDirector.start(hby=hby,
+                              topics=["/receipt", "/replay", "/multisig", "/credential", "/delegate",
+                                      "/challenge", "/oobi"],
+                              **kwa)
 
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield tock)
-
-        hab = self.hby.habByName(self.alias)
+        hab = hby.habByName(alias)
         if hab is None:
-            raise ValueError(f"no AID with alias {self.alias}")
+            raise ValueError(f"no AID with alias {alias}")
 
-        esc = self.hby.db.gdee.get(keys=(hab.pre,))
+        esc = hby.db.gdee.get(keys=(hab.pre,))
         if not esc:
-            raise ValueError(f"no escrowed events for {self.alias} ({hab.pre})")
+            raise ValueError(f"no escrowed events for {alias} ({hab.pre})")
 
         (number, diger) = esc[0]
         src = hab.mhab.pre if isinstance(hab, GroupHab) else hab.pre
         anchor = dict(i=hab.pre, s=number.numh, d=diger.qb64)
-        kwa = dict(version=self.version, gvrsn=self.version, kind=self.kind) if self.version is not None else {}
-        self.witq.query(src=src, pre=hab.kever.delpre, anchor=anchor, **kwa)
+        asking = witq.query(src=src, pre=hab.kever.delpre, anchor=anchor, **kwa)
 
-        print(f"Checking mailboxes for any events to process")
-        while self.hby.db.cgms.get(keys=(hab.pre, number.qb64)) is None:
-            yield 1.0
+        print("Checking mailboxes for any events to process")
+        hby.until(lambda: hby.db.cgms.get(keys=(hab.pre, number.qb64)))
+        flush(asking)
 
         print()
-        printIdentifier(self.hby, hab.pre)
-
-        self.remove([self.mbx, self.counselor, self.witq])
-        return True
+        printIdentifier(hby, hab.pre)

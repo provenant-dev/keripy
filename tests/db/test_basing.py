@@ -12,7 +12,6 @@ from dataclasses import dataclass, asdict
 import pytest
 
 import lmdb
-from hio.base import doing
 
 from keri.kering import Kinds, Ilks, Vrsn_2_0, versify
 from keri.app import openHby
@@ -25,7 +24,7 @@ from keri.core import (Seqner, Diger, Number, Kever, Serder,
                        Kramer, query, exchept)
 
 from keri.core import state as eventState
-from keri.db import (Baser, BaserDoer, Baser, SerderSuber,
+from keri.db import (Baser, SerderSuber,
                      CesrIoSetSuber, CesrSuber, CatCesrIoSetSuber,
                      OnIoDupSuber, IoDupSuber, CatCesrSuber, statedict,
                      openDB, dgKey, snKey, openLMDB, openDB, reopenDB)
@@ -2567,66 +2566,33 @@ def test_statedict():
     """End Test"""
 
 
-def test_baserdoer():
+def test_baser_lifecycle():
     """
-    Test BaserDoer
-
-
+    Baser opens, closes and clears, which upstream BaserDoer did on enter and exit
     """
     db0 = Baser(name='test0', temp=True, reopen=False)
-    assert db0.opened == False
-    assert db0.path == None
-    assert db0.env == None
-
-    dbDoer0 = BaserDoer(baser=db0)
-    assert dbDoer0.baser == db0
-    assert dbDoer0.baser.opened == False
-
     db1 = Baser(name='test1', temp=True, reopen=False)
-    assert db1.opened == False
-    assert db1.path == None
-    assert db1.env == None
+    for db in (db0, db1):
+        assert db.opened == False
+        assert db.path == None
+        assert db.env == None
 
-    dbDoer1 = BaserDoer(baser=db1)
-    assert dbDoer1.baser == db1
-    assert dbDoer1.baser.opened == False
+    for _ in range(2):  # what was closed and cleared can be opened again
+        for db in (db0, db1):
+            db.reopen()
+            assert db.opened
+            assert os.path.join("_test", "keri", "db", "test") in db.path
 
-    limit = 0.25
-    tock = 0.03125
-    doist = doing.Doist(limit=limit, tock=tock)
+        # closing one leaves the other open
+        db0.close(clear=True)
+        assert db0.opened == False
+        assert db1.opened == True
 
-    doers = [dbDoer0, dbDoer1]
-
-    doist.doers = doers
-    doist.enter()
-    assert len(doist.deeds) == 2
-    assert [val[1] for val in doist.deeds] == [0.0, 0.0]  #  retymes
-    for doer in doers:
-        assert doer.baser.opened
-        assert os.path.join("_test", "keri", "db", "test") in doer.baser.path
-
-    doist.recur()
-    assert doist.tyme == 0.03125  # on next cycle
-    assert len(doist.deeds) == 2
-    for doer in doers:
-        assert doer.baser.opened == True
-
-    for dog, retyme, index in doist.deeds:
-        dog.close()
-
-    for doer in doers:
-        assert doer.baser.opened == False
-        assert doer.baser.env == None
-        assert not os.path.exists(doer.baser.path)
-
-    # start over
-    doist.tyme = 0.0
-    doist.do(doers=doers)
-    assert doist.tyme == limit
-    for doer in doers:
-        assert doer.baser.opened is False
-        assert doer.baser.env is None
-        assert not os.path.exists(doer.baser.path)
+        db1.close(clear=True)
+        for db in (db0, db1):
+            assert db.opened == False
+            assert not os.path.exists(db.path)
+            assert db.env == None
 
     """End Test"""
 

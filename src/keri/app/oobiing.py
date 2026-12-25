@@ -10,8 +10,8 @@ from urllib import parse
 from urllib.parse import urlparse
 
 import falcon
-from hio.base import doing
-from hio.help import decking, ogler
+from ..acting import Actor
+from ..help import Cues, ogler
 
 from .httping import Clienter,CESR_CONTENT_TYPE
 from .organizing import Organizer
@@ -294,19 +294,22 @@ def oobiRequestExn(hab, dest, oobi, version=Version, pvrsn=None, gvrsn=Version,
     return exn, ims
 
 
-class Oobiery:
+class Oobiery(Actor):
     """ Resolver for OOBIs"""
 
     RetryDelay = 30
+    Period = 0.25  # seconds between checks for new OOBIs
 
     def __init__(self, hby, rvy=None, clienter=None, cues=None, version=None):
-        """  DoDoer to handle the request and parsing of OOBIs
-
+        """
         Parameters:
             hby (Habery): database environment
-            clienter (Clienter): DoDoer client provider responsible for managing HTTP client requests
-            cues (decking.Deck): outbound cues from processing oobis"""
-
+            rvy (Revery|None): that gets a route for introductions
+            clienter (Clienter|None): makes the requests
+            cues (Cues|None): get a dict(kin=, oobi=) for each response, for use
+                by an application. Nothing within keri needs them
+            version (Versionage|None): protocol version of messages parsed"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.rvy = rvy
         if self.rvy is not None:
@@ -323,9 +326,21 @@ class Oobiery:
         kvy.registerReplyRoutes(router=rtr)
         self.parser = Parser(framed=True, kvy=kvy, rvy=rvy, version=self.version)
 
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else Cues()
         self.clients = dict()
-        self.doers = [self.clienter, doing.doify(self.scoobiDo)]
+
+    def opened(self):
+        self.sweep()
+
+    def closed(self):
+        self.clienter.close()
+
+    def sweep(self):
+        """Process what is new. Runs again at each response and four times a second,
+        since OOBIs are added to the database from elsewhere"""
+        self.clienter.prune()
+        self.step(self.processFlows)
+        self.later(self.Period, self.sweep)
 
     def registerReplyRoutes(self, router):
         """ Register the routes for processing messages embedded in `rpy` event messages
@@ -407,24 +422,6 @@ class Oobiery:
         obr = OobiRecord(cid=cid, date=dt)
         self.hby.db.oobis.put(keys=(oobi,), val=obr)
 
-    def scoobiDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatibile generator method (doer dog) to process
-            .exc responses and pass them on to the HTTPRespondant
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list"""
-        _ = (yield tock)
-
-        while True:
-            self.processFlows()
-            yield tock
-
     def processFlows(self):
         """
         Process OOBI URLs by requesting from the endpoint and parsing the results"""
@@ -499,26 +496,26 @@ class Oobiery:
                 response = client.responses.popleft()
                 self.clienter.remove(client)
 
-                if response["status"] == 404:
+                if response.status == 404:
                     print(f"{url} not found")
                     self.hby.db.coobi.rem(keys=(url,))
                     self.hby.db.eoobi.pin(keys=(url,), val=obr)
                     continue
 
-                elif not response["status"] == 200:
-                    print("invalid status for oobi response: {}".format(response["status"]))
+                elif not response.status == 200:
+                    print("invalid status for oobi response: {}".format(response.status))
                     self.hby.db.coobi.rem(keys=(url,))
                     obr.state = Result.failed
                     self.hby.db.roobi.put(keys=(url,), val=obr)
 
-                elif response["headers"]["Content-Type"] in (
+                elif response.headers["Content-Type"] in (
                     CESR_CONTENT_TYPE,
                     "application/json+cesr",
                     "application/cesr+json",
                 ):  # CESR Stream response to OOBI (canonical + legacy variants)
-                    self.parser.parse(ims=bytearray(response["body"]))
-                    if OOBI_AID_HEADER in response["headers"]:
-                        obr.cid = response["headers"][OOBI_AID_HEADER]
+                    self.parser.parse(ims=bytearray(response.body))
+                    if OOBI_AID_HEADER in response.headers:
+                        obr.cid = response.headers[OOBI_AID_HEADER]
 
                     if obr.oobialias is not None and obr.cid:
                         self.org.update(pre=obr.cid, data=dict(alias=obr.oobialias, oobi=url))
@@ -527,9 +524,9 @@ class Oobiery:
                     obr.state = Result.resolved
                     self.hby.db.roobi.put(keys=(url,), val=obr)
 
-                elif response["headers"]["Content-Type"] == "application/schema+json":  # Schema response to data OOBI
+                elif response.headers["Content-Type"] == "application/schema+json":  # Schema response to data OOBI
                     try:
-                        schemer = Schemer(raw=bytearray(response["body"]))
+                        schemer = Schemer(raw=bytearray(response.body))
                         if schemer.said == obr.said:
                             self.hby.db.schema.pin(keys=(schemer.said,), val=schemer)
                             result = Result.resolved
@@ -543,10 +540,10 @@ class Oobiery:
                     self.hby.db.coobi.rem(keys=(url,))
                     self.hby.db.roobi.put(keys=(url,), val=obr)
 
-                elif response["headers"]["Content-Type"].startswith("application/json"):  # Unsigned rpy OOBI or Schema
+                elif response.headers["Content-Type"].startswith("application/json"):  # Unsigned rpy OOBI or Schema
 
                     try:
-                        schemer = Schemer(raw=bytearray(response["body"]))
+                        schemer = Schemer(raw=bytearray(response.body))
                         if schemer.said == obr.said:
                             self.hby.db.schema.pin(keys=(schemer.said,), val=schemer)
                             result = Result.resolved
@@ -562,7 +559,7 @@ class Oobiery:
                         pass
 
                     try:
-                        serder = SerderKERI(raw=bytearray(response["body"]))
+                        serder = SerderKERI(raw=bytearray(response.body))
                     except ValueError:
                         obr.state = Result.failed
                         self.hby.db.coobi.rem(keys=(url,))
@@ -586,7 +583,7 @@ class Oobiery:
                     obr.state = Result.failed
                     self.hby.db.roobi.put(keys=(url,), val=obr)
                     logger.error("invalid content type for oobi response: {}"
-                                 .format(response["headers"]["Content-Type"]))
+                                 .format(response.headers["Content-Type"]))
 
                 self.cues.append(dict(kin=obr.state, oobi=url))
 
@@ -619,7 +616,7 @@ class Oobiery:
                 self.hby.db.oobis.pin(keys=(url,), val=obr)
 
     def request(self, url, obr):
-        client = self.clienter.request("GET", url=url)
+        client = self.clienter.request("GET", url=url, notify=self.me.sweep)
         if client is None:
             self.hby.db.oobis.rem(keys=(url,))
             print(f"error getting client for {url}, aborting OOBI")
@@ -649,21 +646,35 @@ class Oobiery:
         self.hby.db.moobi.put(keys=(url,), val=mobr)
 
 
-class Authenticator:
+class Authenticator(Actor):
+    """ Performs multi-factor authentication with well known OOBIs"""
+
+    Period = 0.25  # seconds between checks for new well known OOBIs
 
     def __init__(self, hby, clienter=None):
         """
-
         Parameters:
-            hby (Habery): Identifier database environment
-            clienter (Clienter): DoDoer client provider responsible for managing HTTP client requests"""
+            hby (Habery): database environment
+            clienter (Clienter|None): makes the requests"""
+        super().__init__(db=hby.db)
         self.hby = hby
         self.clienter = clienter if clienter is not None else Clienter()
         self.clients = dict()
-        self.doers = [self.clienter, doing.doify(self.authzDo)]
+
+    def opened(self):
+        self.sweep()
+
+    def closed(self):
+        self.clienter.close()
+
+    def sweep(self):
+        """Process what is new. Runs again at each response and four times a second"""
+        self.clienter.prune()
+        self.step(self.processFlows)
+        self.later(self.Period, self.sweep)
 
     def request(self, wurl, obr):
-        client = self.clienter.request("GET", wurl)
+        client = self.clienter.request("GET", wurl, notify=self.me.sweep)
 
         self.clients[wurl] = client
         self.hby.db.woobi.rem(keys=(wurl,))
@@ -673,24 +684,6 @@ class Authenticator:
         now = nowIso8601()
         wkan = WellKnownAuthN(url=url, dt=now)
         self.hby.db.wkas.add(keys=(cid,), val=wkan)
-
-    def authzDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatibile generator method (doer dog) to process
-            .exc responses and pass them on to the HTTPRespondant
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Usage:
-            add result of doify on this method to doers list"""
-        _ = (yield tock)
-
-        while True:
-            self.processFlows()
-            yield tock
 
     def processFlows(self):
         """ Process well-known authentication URLs"""
@@ -726,7 +719,7 @@ class Authenticator:
             if client.responses:
                 response = client.responses.popleft()
 
-                if 200 >= response["status"] <= 399:
+                if 200 >= response.status <= 399:
                     print(wurl, "succeeded")
                     self.addAuthToAid(obr.cid, wurl)
                     state = Result.resolved

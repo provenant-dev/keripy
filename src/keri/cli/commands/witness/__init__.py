@@ -5,8 +5,7 @@ keri.app.cli.commands.witness Package
 
 """
 
-from .authenticate import AuthDoer
-from .demo import demo, InitDoer
+from .authenticate import enroll
+from .demo import demo
 from .list import listWitnesses
 from .start import launch, runWitness
-from .submit import SubmitDoer

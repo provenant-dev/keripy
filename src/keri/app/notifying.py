@@ -6,6 +6,7 @@ import os
 from collections.abc import Iterable
 from typing import Union, Type
 
+from ..acting import owned
 from ..kering import ValidationError
 from ..help import nowIso8601
 from ..core import Cigar, Dicter
@@ -352,7 +353,16 @@ class Notifier:
         self.hby = hby
         self.signaler = signaler if signaler is not None else Signaler()
         self.noter = noter if noter is not None else Noter(name=hby.name, temp=hby.temp)
+        if self.noter.master is None:
+            self.noter.master = hby.db
 
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.noter, "scribe", None)
+
+
+    @owned
     def add(self, attrs):
         """  Add unread notice to the end of the current list of notices
 
@@ -375,6 +385,7 @@ class Notifier:
         else:
             return False
 
+    @owned
     def rem(self, rid):
         """ Mark as Read
 
@@ -403,6 +414,7 @@ class Notifier:
 
         return True
 
+    @owned
     def mar(self, rid):
         """ Mark as Read
 

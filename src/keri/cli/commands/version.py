@@ -5,8 +5,6 @@ keri.app.cli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from keri import __version__
 
 from ..common import Parsery, existingHby
@@ -16,16 +14,12 @@ parser = argparse.ArgumentParser(description='Print version of KLI', parents=[Pa
 parser.set_defaults(handler=lambda args: handler(args))
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(version, **kwa)]
+    version(args)
 
 
-def version(tymth, tock=0.0, **opts):
+def version(args):
     """ Command line version handler
     """
-    _ = (yield tock)
-
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran

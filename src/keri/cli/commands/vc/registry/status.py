@@ -1,11 +1,10 @@
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from .....help import ogler
 
-from ....common import Parsery, setupHby
+from ....common import Parsery, setupHby, closing
 
-from .....app import MailboxDirector, HaberyDoer, Counselor
+from .....app import MailboxDirector, Counselor
 from .....core import SerderKERI
 from .....vdr import Regery
 
@@ -21,65 +20,34 @@ parser.add_argument("--verbose", "-V", help="print JSON of all current events", 
 
 
 def registryStatus(args):
-    name = args.name
-    bran = args.bran
-    base = args.base
-    verbose = args.verbose
-    registryName = args.registry_name
-
-    icpDoer = RegistryStatusor(name=name, base=base, bran=bran, registryName=registryName, verbose=verbose)
-
-    doers = [icpDoer]
-    return doers
+    """ Command line handler for printing the status of a credential registry """
+    printRegistry(name=args.name, base=args.base, bran=args.bran,
+                  registryName=args.registry_name, verbose=args.verbose)
 
 
-class RegistryStatusor(doing.DoDoer):
+def printRegistry(name, base, bran, registryName, verbose):
+    """ Print the status of a credential registry
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        registryName (str): local name of the registry
+        verbose (bool): True means print the events of the registry too
     """
+    hby = setupHby(name=name, base=base, bran=bran)
+    rgy = Regery(hby=hby, name=name, base=base)
+    with closing(hby, rgy):
+        Counselor.start(hby=hby)
+        mbx = MailboxDirector.start(hby=hby, topics=["/receipt", "/multisig", "/replay"]).proxy()
+        # as the original, look only after the escrows have been processed once
+        mbx.processEscrows().get()
 
-    """
-
-    def __init__(self, name, base, bran, registryName, verbose):
-        """
-
-
-        """
-        self.name = name
-        self.registryName = registryName
-        self.verbose = verbose
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.hbyDoer = HaberyDoer(habery=self.hby)  # setup doer
-        counselor = Counselor(hby=self.hby)
-
-        mbx = MailboxDirector(hby=self.hby, topics=["/receipt", "/multisig", "/replay"])
-        doers = [self.hbyDoer, counselor, mbx]
-        self.toRemove = list(doers)
-
-        doers.extend([doing.doify(self.statusDo)])
-        super(RegistryStatusor, self).__init__(doers=doers)
-
-    def statusDo(self, tymth, tock=0.0, **kwa):
-        """ Process incoming messages to incept a credential registry
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        reg = self.rgy.registryByName(self.registryName)
+        reg = rgy.registryByName(registryName)
         print(f"Registry:  {reg.regk}")
         print(f"Seq No.  {reg.tever.sn}")
         print(f"    Controlling Identifier:  {reg.hab.pre}")
         print()
-
         if reg.tever.noBackers:
             print("Backers: Not supported")
         else:
@@ -91,14 +59,11 @@ class RegistryStatusor(doing.DoDoer):
             print("Events:\tEstablishment Only")
         else:
             print("Events:\tInteraction Allowed")
-
         print()
-        if self.verbose:
+
+        if verbose:
             cloner = reg.reger.clonePreIter(pre=reg.regk, fn=0)  # create iterator at 0
             for msg in cloner:
                 srdr = SerderKERI(raw=msg)
                 print(srdr.pretty())
                 print()
-
-        self.remove(self.toRemove)
-

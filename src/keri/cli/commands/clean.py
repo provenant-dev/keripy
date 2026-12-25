@@ -5,10 +5,9 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ...help import ogler
 
-from ..common import Parsery, setupHby
+from ..common import Parsery, setupHby, closing
 
 
 logger = ogler.getLogger()
@@ -21,8 +20,7 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-    clean = CleanDoer(args)
-    return [clean]
+    clean(args)
 
 
 parser = argparse.ArgumentParser(description='Cleans and migrates a database and keystore', 
@@ -30,16 +28,10 @@ parser = argparse.ArgumentParser(description='Cleans and migrates a database and
 parser.set_defaults(handler=handler)
 parser.add_argument('--temp', '-t', help='create a temporary keystore, used for testing', default=False)
 
-class CleanDoer(doing.Doer):
-
-    def __init__(self, args):
-        self.args = args
-        super(CleanDoer, self).__init__()
-
-    def recur(self, tyme):
-        hby = setupHby(name=self.args.name, base=self.args.base,
-                       bran=self.args.bran, temp=self.args.temp)
-
+def clean(args):
+    """ Clear the escrows of a database, migrate it and then rebuild it without what does
+    not verify """
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran, temp=args.temp)) as hby:
         print("Clearing escrows...")
         hby.db.clearEscrows()
         print("Finished")
@@ -48,11 +40,7 @@ class CleanDoer(doing.Doer):
         hby.db.migrate()
         print("Finished")
 
-        hby = setupHby(name=self.args.name, base=self.args.base,
-                       bran=self.args.bran, temp=self.args.temp)
-
+    with closing(setupHby(name=args.name, base=args.base, bran=args.bran, temp=args.temp)) as hby:
         print("Database open, performing clean...")
         hby.db.clean()
         print("Finished")
-
-        return True

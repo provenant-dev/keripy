@@ -6,19 +6,18 @@ keri.kli.commands module
 """
 
 import argparse
+import time
 import datetime
 import os
 import json
 import sys
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import (Parsery, Colors, Symbols,
-                       setupHby, aliasInput)
+from ...common import Parsery, Colors, Symbols, setupHby, aliasInput, closing
 
 from ....kering import ConfigurationError
-from ....app import MailboxDirector, Notifier, Organizer
+from ....app import MailboxDirector, Notifier
 from ....core import Schemer
 from ....help import helping
 from ....peer import Exchanger, cloneMessage
@@ -44,67 +43,56 @@ parser.add_argument("--sent", help="Show messages sent by a local identifier, de
 
 
 def listNotes(args):
-    """ Command line list credential registries handler
+    """ Command line handler for listing IPEX messages
 
     """
-    ld = ListDoer(name=args.name,
-                  alias=args.alias,
-                  base=args.base,
-                  bran=args.bran,
-                  poll=args.poll,
-                  verbose=args.verbose,
-                  said=args.said,
-                  typ=args.type,
-                  sent=args.sent)
-    return [ld]
+    hby = setupHby(name=args.name, base=args.base, bran=args.bran)
+    rgy = Regery(hby=hby, name=args.name, base=args.base)
+    with closing(hby, rgy):
+        if args.alias is None:
+            aliasInput(hby)
+
+        Lister(hby, rgy, verbose=args.verbose, said=args.said, typ=args.type,
+               sent=args.sent).list(poll=args.poll)
 
 
-class ListDoer(doing.DoDoer):
+class Lister:
+    """ Prints received or sent IPEX messages """
 
-    def __init__(self, name, alias, base, bran, poll=False, verbose=False, said=False, typ=None, sent=False):
-        self.poll = poll
+    def __init__(self, hby, rgy, verbose=False, said=False, typ=None, sent=False):
+        """
+        Parameters:
+            hby (Habery): whose messages to list
+            rgy (Regery): for credentials
+            verbose (bool): True means print credentials in full
+            said (bool): True means print only the SAID of each message
+            typ (str|None): of messages to list, such as "grant". None means any
+            sent (bool): True means list sent instead of received messages
+        """
+        self.hby = hby
         self.type = typ
         self.verbose = verbose
         self.said = said
         self.sent = sent
         self.notes = []
 
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        if alias is None:
-            alias = aliasInput(self.hby)
+        self.notifier = Notifier(hby=hby)
+        self.vry = Verifier(hby=hby, reger=rgy.reger)
+        exc = Exchanger(hby=hby, handlers=[])
+        loadHandlers(hby, exc, self.notifier)
+        self.mbx = MailboxDirector.start(hby=hby, topics=['/replay', '/reply', '/credential'],
+                                         exc=exc, verifier=self.vry).proxy()
+        # as the original, look only after the escrows have been processed once
+        self.mbx.processEscrows().get()
 
-        self.hab = self.hby.habByName(alias)
-        self.notifier = Notifier(hby=self.hby)
-        self.org = Organizer(hby=self.hby)
-        self.rgy = Regery(hby=self.hby, name=name, base=base)
-        self.vry = Verifier(hby=self.hby, reger=self.rgy.reger)
-        self.exc = Exchanger(hby=self.hby, handlers=[])
-        loadHandlers(self.hby, self.exc, self.notifier)
-        self.mbx = MailboxDirector(hby=self.hby, topics=['/replay', '/reply', '/credential'],
-                                               exc=self.exc, verifier=self.vry)
-
-        self.doers = [self.mbx]
-
-        super(ListDoer, self).__init__(doers=self.doers + [doing.doify(self.listDo)])
-
-    def listDo(self, tymth, tock=0.0, **kwa):
-        """ Check for any credential messages in mailboxes and list all held credentials
+    def list(self, poll=False):
+        """ Print the messages
 
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
+            poll (bool): True means check mailboxes for messages first
         """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        if self.poll:
+        if poll:
+            times = self.mbx.times.get()
             end = helping.nowUTC() + datetime.timedelta(seconds=5)
             if not self.said:
                 sys.stdout.write(f"Checking mailboxes for any ipex messages")
@@ -113,9 +101,9 @@ class ListDoer(doing.DoDoer):
                 if not self.said:
                     sys.stdout.write(".")
                     sys.stdout.flush()
-                if "/credential" in self.mbx.times:
-                    end = self.mbx.times['/credential'] + datetime.timedelta(seconds=5)
-                yield 1.0
+                if "/credential" in times:
+                    end = times['/credential'] + datetime.timedelta(seconds=5)
+                time.sleep(1.0)
             if not self.said:
                 print()
 
@@ -165,15 +153,13 @@ class ListDoer(doing.DoDoer):
                         print("Unknown Type")
                 print()
 
-        self.remove(self.doers)
-
     def grant(self, exn):
         print(f"GRANT - SAID: {exn.said}")
         sad = exn.ked['e']["acdc"]
         iss = exn.ked['e']['iss']
 
         schema = sad['s']
-        scraw = self.mbx.verifier.resolver.resolve(schema)
+        scraw = self.vry.resolver.resolve(schema)
         if not scraw:
             raise ConfigurationError("Credential schema {} not found".format(schema))
 
@@ -228,7 +214,7 @@ class ListDoer(doing.DoDoer):
             sad = spurned.ked['e']["acdc"]
 
             schema = sad['s']
-            scraw = self.mbx.verifier.resolver.resolve(schema)
+            scraw = self.vry.resolver.resolve(schema)
             if not scraw:
                 raise ConfigurationError("Credential schema {} not found".format(schema))
 
@@ -244,7 +230,7 @@ class ListDoer(doing.DoDoer):
         sad = admitted.ked['e']["acdc"]
 
         schema = sad['s']
-        scraw = self.mbx.verifier.resolver.resolve(schema)
+        scraw = self.vry.resolver.resolve(schema)
         if not scraw:
             raise ConfigurationError("Credential schema {} not found".format(schema))
 

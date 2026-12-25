@@ -6,10 +6,9 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import setupHby, Parsery
+from ...common import Parsery, existingHby
 
 from ....kering import Schemes
 from ....core import messagize
@@ -25,60 +24,33 @@ parser.add_argument("--aid", "-a", help="qualified base64 of AID to export rpy m
 
 
 def export_ends(args):
-    """ Command line list credential registries handler
+    """ Command line tool for exporting endpoint records of an identifier """
+    with existingHby(name=args.name, base=args.base, bran=args.bran) as hby:
+        exportEnds(hby, args.aid)
 
+
+def exportEnds(hby, aid):
+    """ Print the location scheme replies of aid
+
+    Parameters:
+        hby (Habery): database to read
+        aid (str): qb64 identifier prefix of the endpoint provider
     """
-    ld = ExportDoer(name=args.name,
-                    base=args.base,
-                    bran=args.bran,
-                    aid=args.aid)
-    return [ld]
+    for scheme in Schemes:
+        keys = (aid, scheme)
+        said = hby.db.lans.get(keys=keys)
+        if said is not None:
+            serder = hby.db.rpys.get(keys=(said.qb64,))
+            cigars = hby.db.scgs.get(keys=(said.qb64,))
+            sigers = hby.db.tsgs.get(keys=(said.qb64,))
 
+            if len(cigars) == 1:
+                (verfer, cigar) = cigars[0]
+                cigar.verfer = verfer
+            else:
+                cigar = None
 
-class ExportDoer(doing.DoDoer):
-
-    def __init__(self, name, base, bran, aid):
-        self.aid = aid
-
-        self.hby = setupHby(name=name, base=base, bran=bran)
-
-        doers = [doing.doify(self.exportDo)]
-
-        super(ExportDoer, self).__init__(doers=doers)
-
-    def exportDo(self, tymth, tock=0.0, **kwa):
-        """ Export any end reply messages previous saved for the provided AID
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        for scheme in Schemes:
-            keys = (self.aid, scheme)
-            said = self.hby.db.lans.get(keys=keys)
-            if said is not None:
-                serder = self.hby.db.rpys.get(keys=(said.qb64,))
-                cigars = self.hby.db.scgs.get(keys=(said.qb64,))
-                sigers = self.hby.db.tsgs.get(keys=(said.qb64,))
-
-                if len(cigars) == 1:
-                    (verfer, cigar) = cigars[0]
-                    cigar.verfer = verfer
-                else:
-                    cigar = None
-                print(messagize(serder=serder,
-                                cigars=[cigar],
-                                sigers=sigers,
-                                framed=False))
-
-        return True
+            print(messagize(serder=serder,
+                            cigars=[cigar],
+                            sigers=sigers,
+                            framed=False))

@@ -10,7 +10,8 @@ from dataclasses import asdict
 from urllib.parse import urlsplit
 from math import ceil
 from ordered_set import OrderedSet as oset
-from hio.help import decking, ogler
+from ..acting import owned
+from ..help import decking, ogler
 
 
 from ..kering import (KeriError, MissingEntryError, UntrustedKeyStateSource,
@@ -4265,7 +4266,7 @@ class Kevery:
                 non-idempotent way. Useful for reinitializing the Kevers from
                 a persisted KEL without updating non-idempotent first seen .fels
                 and timestamps."""
-        self.cues = cues if cues is not None else decking.Deck()  # subclass of deque
+        self.cues = cues if cues is not None else decking.Cues()  # subclass of deque
         if db is None:
             db = Baser(reopen=True)  # default name = "main"
         self.db = db
@@ -4287,6 +4288,12 @@ class Kevery:
         self.cloned = True if cloned else False  # process as cloned
         self.direct = True if direct else False  # process as direct mode
         self.check = True if check else False  # process as check mode
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.db, "scribe", None)
+
 
 
     @property
@@ -4364,6 +4371,7 @@ class Kevery:
         return None
 
 
+    @owned
     def processEvent(self, serder, sigers, *, wigers=None, delsner=None, delsger=None,
                      firner=None, dater=None, eager=False, local=None, **kwa):
         """
@@ -4604,6 +4612,7 @@ class Kevery:
                         raise LikelyDuplicitousError(msg)
 
 
+    @owned
     def processReceipt(self, serder, *, cigars=None, wigers=None, tsgs=None,
                        local=None, **kwa):
         """
@@ -4863,6 +4872,7 @@ class Kevery:
             raise UnverifiedReceiptError(msg)
 
 
+    @owned
     def processMsg(self, kwa=None):
         """Process one non-key-event KERI message with attachments.
 
@@ -5027,14 +5037,17 @@ class Kevery:
                     f"Unexpected non-event message type {ilk} "
                     f"for msg={serder.pretty()}")
 
+    @owned
     def processPro(self, serder, kwa):
         """Stub: exchange proposal message; no processing yet."""
         pass
 
+    @owned
     def processBar(self, serder, kwa):
         """Stub: exchange barrier message; no processing yet."""
         pass
 
+    @owned
     def processAttachedReceiptCouples(self, serder, cigars, *, firner=None,
                                       local=None, **kwa):
         """
@@ -5115,6 +5128,7 @@ class Kevery:
                     self.db.rcts.add(keys=(pre, ldig), val=(cigar.verfer, cigar))
 
 
+    @owned
     def processAttachedReceiptSigGroups(self, serder, tsgs, *, firner=None,
                                          local=None, **kwa):
         """Process one attachment quadruple that represents an endorsement from
@@ -5253,6 +5267,7 @@ class Kevery:
         router.addRoute("/watcher/{aid}/{action}", self, suffix="AddWatched")
 
 
+    @owned
     def processReplyEndRole(self, *, serder, diger, route, cigars=None, tsgs=None, **kwargs):
         """
         Process one reply message for route = /end/role/add or /end/role/cut
@@ -5348,6 +5363,7 @@ class Kevery:
         self.updateEnd(keys=keys, saider=diger, allowed=allowed)  # update .eans and .ends
 
 
+    @owned
     def processReplyLocScheme(self, *, serder, diger, route,
                               cigars=None, tsgs=None):
         """
@@ -5446,6 +5462,7 @@ class Kevery:
         self.updateLoc(keys=keys, saider=diger, url=url)  # update .lans and .locs
 
 
+    @owned
     def processReplyKeyStateNotice(self, *, serder, diger, route,
                                    cigars=None, tsgs=None, **kwa):
         """ Process one reply message for key state = /ksn
@@ -5636,6 +5653,7 @@ class Kevery:
             self.db.kdts.rem(keys=keys)
 
 
+    @owned
     def processReplyAddWatched(self, *, serder, diger, route,
                                cigars=None, tsgs=None, **kwa):
         """ Process one reply message for adding an AID for a watcher to watch
@@ -5729,6 +5747,7 @@ class Kevery:
         self.db.obvs.pin(keys=keys, val=observed)  # overwrite
 
 
+    @owned
     def processQuery(self, serder, *, source=None, sigers=None, cigars=None, **kwa):
         """Process query mode replay message for collective or single element query.
         Assume promiscuous mode for now.
@@ -5888,6 +5907,7 @@ class Kevery:
                 return None
 
 
+    @owned
     def escrowMFEvent(self, serder, sigers, wigers=None,
                       number=None, diger=None, local=True):
         """
@@ -5926,6 +5946,7 @@ class Kevery:
         logger.debug("Kevery process: escrowed misfit event=\n%s", serder.pretty())
 
 
+    @owned
     def escrowOOEvent(self, serder, sigers, delsner=None, delsger=None, wigers=None, local=True):
         """Update associated logs for escrow of Out-of-Order event
 
@@ -5961,6 +5982,7 @@ class Kevery:
         # log escrowed
         logger.debug("Kevery process: escrowed out of order event=\n%s", serder.pretty())
 
+    @owned
     def escrowQueryNotFoundEvent(self, prefixer, serder, sigers, cigars=None):
         """
         Update associated logs for escrow of Query Not Found event
@@ -5984,6 +6006,7 @@ class Kevery:
         logger.trace("Kevery: escrowed query not found event = %s", serder.said)
         logger.trace("Event Body=\n%s\n", serder.pretty())
 
+    @owned
     def escrowLDEvent(self, serder, sigers, local=True):
         """
         Update associated logs for escrow of Likely Duplicitous event
@@ -6013,6 +6036,7 @@ class Kevery:
         # log duplicitous
         logger.debug("Kevery process: escrowed likely duplicitous event=\n%s\n", serder.pretty())
 
+    @owned
     def escrowUWReceipt(self, serder, wigers, said):
         """
         Update associated logs for escrow of Unverified Event Witness Receipt
@@ -6048,6 +6072,7 @@ class Kevery:
         logger.debug("Kevery process: escrowed unverified witness indexed receipt"
                      " of pre= %s sn=%x dig=%s", serder.pre, serder.sn, said)
 
+    @owned
     def escrowUReceipt(self, serder, cigars, said):
         """
         Update associated logs for escrow of Unverified Event Receipt (non-transferable)
@@ -6082,6 +6107,7 @@ class Kevery:
         logger.debug("Kevery process: escrowed unverified receipt of pre= %s "
                      " sn=%x dig=%s", serder.pre, serder.sn, said)
 
+    @owned
     def escrowTRGroups(self, serder, tsgs):
         """
         Update associated logs for escrow of Transferable Receipt Groups for
@@ -6132,6 +6158,7 @@ class Kevery:
                          serder.sn, serder.ked["d"], prefixer.qb64)
 
 
+    @owned
     def escrowTReceipts(self, serder, prefixer, number, saider, sigers):
         """
         Update associated logs for escrow of Transferable Event Receipt Group
@@ -6182,6 +6209,7 @@ class Kevery:
                     serder.sn, serder.ked["d"], prefixer.qb64)
 
 
+    @owned
     def escrowTransReceiptGroup(self, serder, sprefixer, snumber, diger, sigers):
         """Update associated logs for escrow of Unverified Transferable Receipt
         (transferable)
@@ -6222,6 +6250,7 @@ class Kevery:
                          "receipt of pre= %s sn=%x dig=%s", serder.pre, serder.sn,
                          serder.said)
 
+    @owned
     def processEscrows(self):
         """
         Iterate throush escrows and process any that may now be finalized"""
@@ -6242,6 +6271,7 @@ class Kevery:
                 logger.exception("Kevery other escrow process error: %s\n", ex.args[0])
             raise ex
 
+    @owned
     def processEscrowOutOfOrders(self):
         """
         Process events escrowed by Kever that are recieved out-of-order.
@@ -6369,6 +6399,7 @@ class Kevery:
                 logger.debug("Event=\n%s\n", eserder.pretty())
 
 
+    @owned
     def processEscrowPartialSigs(self):
         """
         Process events escrowed by Kever that were only partially fulfilled,
@@ -6523,6 +6554,7 @@ class Kevery:
                 #break
             #key = ekey  # setup next while iteration, with key after ekey
 
+    @owned
     def processEscrowPartialWigs(self):
         """
         Process events escrowed by Kever that were only partially fulfilled
@@ -6673,6 +6705,7 @@ class Kevery:
                 logger.debug("Event=\n%s\n", eserder.pretty())
 
 
+    @owned
     def processEscrowPartialDels(self):
         """
         Process delgated events escrowed by Kever that were only partially fulfilled
@@ -6829,6 +6862,7 @@ class Kevery:
                 logger.debug("Event=\n%s\n", eserder.pretty())
 
 
+    @owned
     def processEscrowUnverWitness(self):
         """
         Process escrowed unverified event receipts from witness receiptors
@@ -6934,6 +6968,7 @@ class Kevery:
                 self.db.uwes.rem(keys=(pre,), on=sn, val=(rdig, wig))
                 logger.info("Kevery UWE unescrow succeeded for event pre=%s sn=%s", pre, sn)
 
+    @owned
     def processEscrowUnverNonTrans(self):
         """
         Process escrowed unverified event receipts from nontrans receiptors
@@ -7087,6 +7122,7 @@ class Kevery:
                             "sn=%s", pre, sn)
 
 
+    @owned
     def processEscrowDelegables(self):
         """
         Process events escrowed by Kever that require delegation.
@@ -7189,6 +7225,7 @@ class Kevery:
                 logger.debug(f"Event=\n%s\n", eserder.pretty())
 
 
+    @owned
     def processQueryNotFound(self):
         """
         Process qry events escrowed by Kevery for KELs that have not yet met the criteria of the query.
@@ -7396,6 +7433,7 @@ class Kevery:
 
         return found
 
+    @owned
     def processEscrowUnverTrans(self):
         """
         Process event receipts from transferable identifiers (validators)
@@ -7559,6 +7597,7 @@ class Kevery:
                 break
             key = ekey  # setup next while iteration, with key after ekey
 
+    @owned
     def processEscrowDuplicitous(self):
         """
         Process events escrowed by Kever that are likely duplicitous.

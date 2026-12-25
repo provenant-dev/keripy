@@ -5,8 +5,6 @@ keri.app.cli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from ...help import helping
 
 
@@ -15,12 +13,11 @@ parser.set_defaults(handler=lambda args: handler(args))
 
 
 def handler(_):
-    return [doing.doify(time)]
+    time()
 
 
-def time(tymth, tock=0.0, **kwa):
+def time():
     """ time
     """
-    _ = (yield tock)
 
     print(helping.nowIso8601())

@@ -4,14 +4,17 @@ keri.app.signaling module
 
 """
 import datetime
+import threading
 import time
 
 import falcon
-from hio.base import doing
-from hio.help import decking
-
+from ..acting import Actor, Poll
+from ..help import Deck
 from ..core import Dicter
 from ..help import fromIso8601, nowIso8601, nowUTC
+
+
+_access = threading.Lock()  # for signals, shared by notifier and connections
 
 
 def signal(attrs, topic, ckey=None, dt=None):
@@ -87,7 +90,7 @@ class Signal(Dicter):
         return None
 
 
-class Signaler(doing.DoDoer):
+class Signaler(Actor):
     """ Class for sending signals to the controller of an agent.
 
     The signals are just pings to reload data and not persistent messages that can be reread
@@ -97,14 +100,19 @@ class Signaler(doing.DoDoer):
     SignalTimeout = datetime.timedelta(minutes=10)
 
     def __init__(self, signals=None):
-        """Create a signaler with an optional backing signal deck.
-
-        Parameters:
-            signals (Deck): optional deck of Signal instances to reuse
         """
-        self.signals = signals if signals is not None else decking.Deck()
-        doers = [doing.doify(self.expireDo)]
-        super(Signaler, self).__init__(doers=doers)
+        Parameters:
+            signals (Deck|None): outgoing signals, shared with SignalsEnd"""
+        super().__init__()
+        self.signals = signals if signals is not None else Deck()
+
+    def opened(self):
+        self.sweep()
+
+    def sweep(self):
+        """Expire signals, again every second"""
+        self.expire()
+        self.later(1.0, self.sweep)
 
     def push(self, attrs, topic, ckey=None, dt=None):
         """
@@ -119,42 +127,20 @@ class Signaler(doing.DoDoer):
         sig = signal(attrs=attrs, topic=topic, ckey=ckey, dt=dt)
 
         if sig.ckey is not None:
-            for i, s in enumerate(self.signals):
-                if s.ckey == sig.ckey:
-                    self.signals[i] = sig
-                    return
+            with _access:
+                for i, s in enumerate(self.signals):
+                    if s.ckey == sig.ckey:
+                        self.signals[i] = sig
+                        return
 
         self.signals.append(sig)
-
-    def expireDo(self, tymth=None, tock=0.0, **kwa):
-        """
-        Returns doifiable Doist compatible generator method (doer dog)
-
-        Usage:
-            add result of doify on this method to doers list
-
-        Parameters:
-            tymth is injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock is injected initial tock value
-
-        """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:  # loop checking for expired messages
-            now = nowUTC()
-            toRemove = []
-            for sig in self.signals:
-                if now - fromIso8601(sig.dt) > self.SignalTimeout:  # Expire messages that are too old
-                    toRemove.append(sig)
-                yield self.tock
-
-            for sig in toRemove:
-                self.signals.remove(sig)
-
-            yield self.tock
+    def expire(self):
+        """Remove signals older than .SignalTimeout"""
+        now = nowUTC()
+        with _access:
+            for sig in list(self.signals):
+                if now - fromIso8601(sig.dt) > self.SignalTimeout:
+                    self.signals.remove(sig)
 
 
 def loadEnds(app, *, signals=None):
@@ -192,7 +178,7 @@ class SignalsEnd:
              qrycues (Deck): inbound qry response queues
 
         """
-        self.signals = signals if signals is not None else decking.Deck()
+        self.signals = signals if signals is not None else Deck()
 
     def on_post(self, req, rep):
         """
@@ -275,8 +261,14 @@ class SignalIterable:
                 return bytes(f"retry: {self.retry}\n\n".encode("utf-8"))
 
             data = bytearray()
-            while self.signals:
-                sig = self.signals.popleft()
+            if not self.signals:
+                time.sleep(Poll)  # in thread of connection
+
+            with _access:
+                sigs = list(self.signals)
+                self.signals.clear()
+
+            for sig in sigs:
                 topic = sig.topic
                 if topic is not None:
                     data.extend(bytearray("id: {}\nretry: {}\nevent: {}\ndata: ".format(sig.rid, self.retry,

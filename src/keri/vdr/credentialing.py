@@ -7,8 +7,8 @@ VC issuer support
 """
 from typing import Optional
 
-from hio.base import doing
-from hio.help import decking, ogler
+from ..acting import Actor, owned
+from ..help import Cues, ogler
 
 from ..kering import (ClosedError,
                       ConfigurationError, MissingAnchorError,
@@ -55,7 +55,7 @@ class Regery:
         self.name = name
         self.base = base
         self.temp = temp
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else Cues()
 
         self.reger = reger if reger is not None else Reger(name=self.name, base=base, db=self.hby.db, temp=temp,
                                                            reopen=True)
@@ -64,10 +64,17 @@ class Regery:
                                   version=self.hby.version)
 
         self.regs = {}  # List of local registries
+        self.published = set()  # prefixes of TELs sent to witnesses, see Registrar
         self.inited = False
 
         if self.reger.opened:
             self.setup()
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.reger, "scribe", None)
+
 
     def setup(self):
         if not self.reger.opened:
@@ -97,6 +104,7 @@ class Regery:
             self.regs[regk] = reg
             self.reger.registries.add(regk)
 
+    @owned
     def makeRegistry(self, name, prefix, **kwa):
         hab = self.hby.habs[prefix]
         if hab is None:
@@ -109,6 +117,7 @@ class Regery:
 
         return reg
 
+    @owned
     def makeSignifyRegistry(self, name, prefix, regser):
         hab = self.hby.habs[prefix]
         if hab is None:
@@ -136,6 +145,7 @@ class Regery:
         """
         return self.reger.tevers
 
+    @owned
     def processEscrows(self):
         """ Process escrows for each registry """
         self.tvy.processEscrows()
@@ -143,34 +153,6 @@ class Regery:
     def close(self):
         if self.reger.opened:
             self.reger.close()
-
-
-class RegeryDoer(doing.Doer):
-    """ """
-
-    def __init__(self, rgy):
-        self.rgy = rgy
-        super(RegeryDoer, self).__init__()
-
-    def do(self, tymth, tock=0.0, **opts):
-        """
-
-        Parameters:
-            tymth: is injected function wrapper closure returned by .tymen() of
-                  Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock: is injected initial tock value
-            **opts (dict): additional keyword arguments
-
-        Returns:
-            generator: doifiable Doist compatible generator method
-            """
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.rgy.processEscrows()
-            yield self.tock
 
 
 class BaseRegistry:
@@ -203,13 +185,19 @@ class BaseRegistry:
         self.tvy = tvy  # injected
         self.psr = psr  # injected
 
-        self.cues = cues if cues is not None else decking.Deck()
+        self.cues = cues if cues is not None else Cues()
         self.regk = regk
         self.regd = None
         self.vcp = None
         self.cnfg = []
 
         self.inited = False
+
+    @property
+    def scribe(self):
+        """Scribe that performs all changes to the databases, if any"""
+        return getattr(self.reger, "scribe", None)
+
 
     @property
     def tevers(self):
@@ -253,6 +241,7 @@ class BaseRegistry:
     def registries(self):
         return self.reger.registries
 
+    @owned
     def processEvent(self, serder):
         """ Process registry events
 
@@ -267,6 +256,7 @@ class BaseRegistry:
             logger.info("Credential registry missing anchor for inception = %s", serder.said)
             logger.debug("Event=\n%s\n", serder.pretty())
 
+    @owned
     def anchorMsg(self, pre, regd, seqner, saider):
         """Adds to the anchor database a seal of a TEL event to a KEL event.
 
@@ -288,6 +278,7 @@ class Registry(BaseRegistry):
     issuance and revocation.
     """
 
+    @owned
     def make(self, *, nonce=None, noBackers=True, baks=None, toad=None, estOnly=False, vcp=None,
              version=None, kind=None):
         """ Delayed initialization of Issuer.
@@ -334,6 +325,7 @@ class Registry(BaseRegistry):
         self.processEvent(serder=self.vcp)
         self.inited = True
 
+    @owned
     def rotate(self, toad=None, cuts=None, adds=None):
         """ Rotate backer list for registry
 
@@ -363,6 +355,7 @@ class Registry(BaseRegistry):
         self.processEvent(serder=serder)
         return serder
 
+    @owned
     def issue(self, said, dt=None):
         """ Create and process an iss or bis message event
 
@@ -390,6 +383,7 @@ class Registry(BaseRegistry):
         self.processEvent(serder=serder)
         return serder
 
+    @owned
     def revoke(self, said, dt=None):
         """ Perform revocation of credential
 
@@ -434,6 +428,7 @@ class SignifyRegistry(BaseRegistry):
     for Signify controllers.
     """
 
+    @owned
     def make(self, *, regser):
         """ Delayed initialization of Issuer.
 
@@ -458,6 +453,7 @@ class SignifyRegistry(BaseRegistry):
 
         self.inited = True
 
+    @owned
     def rotate(self, serder):
         """ Rotate backer list for registry
 
@@ -476,6 +472,7 @@ class SignifyRegistry(BaseRegistry):
         self.processEvent(serder=serder)
         return serder
 
+    @owned
     def issue(self, said, dt=None):
         """ Create and process an iss or bis message event
 
@@ -500,6 +497,7 @@ class SignifyRegistry(BaseRegistry):
         self.processEvent(serder=serder)
         return serder
 
+    @owned
     def revoke(self, said, dt=None):
         """Create and process credential revocation event
 
@@ -535,19 +533,15 @@ class SignifyRegistry(BaseRegistry):
         return serder
 
 
-class Registrar(doing.DoDoer):
+class Registrar(Actor):
     """
-    Registrar is a DoDoer that manages registry inception, issuance and revocation of credentials,
+    Registrar is an Actor that manages registry inception, issuance and revocation of credentials,
     escrow handling for witnessing TEL events, multisig TEL event processing, and TEL event
     dissemination to witnesses as a fire and forget mechanism. Also supports determining
     if a registry event is complete.
-
-    Doers:
-        witDoer (WitnessReceiptor): Doer for receiving witness receipts
-        witPub (WitnessPublisher): Doer for publishing witness events
-        escrowDo (doified function): Doer for processing TEL event escrows
     """
 
+    Period = 0.5  # seconds between processing escrows
     def __init__(self, hby, rgy, counselor):
         """
         Initialize Registrar instance.
@@ -555,20 +549,39 @@ class Registrar(doing.DoDoer):
         Parameters:
             hby (Habery): instance of local controller's context
             rgy (Regery): instance of Regery for managing registries and TEL Tevery escrows
-            counselor (Counselor): instance of Counselor for multisig group processing of TEL events
+            counselor (ActorProxy): of Counselor for multisig group processing of TEL events
         """
+        super().__init__(db=hby.db)
         self.hby = hby
         self.rgy = rgy
         self.counselor = counselor
+        self._receipted = set()  # (pre, sn) of events with witness receipts
 
-        from ..app.agenting import Receiptor, WitnessPublisher
-        self.receiptor = Receiptor(hby=self.hby)
-        self.witPub = WitnessPublisher(hby=self.hby)
+    @property
+    def receiptor(self):
+        """Proxy of Receiptor that gets the receipts"""
+        from ..app.agenting import Receiptor  # dynamic to avoid circular
+        return self.child(Receiptor, hby=self.hby)
 
-        doers = [self.receiptor, self.witPub, doing.doify(self.escrowDo)]
+    @property
+    def witPub(self):
+        """Proxy of WitnessPublisher that sends TEL events to the witnesses"""
+        from ..app.agenting import WitnessPublisher  # dynamic to avoid circular
+        return self.child(WitnessPublisher, hby=self.hby)
 
-        super(Registrar, self).__init__(doers=doers)
+    def opened(self):
+        self.sweep()
 
+    def receipted(self, pre, sn):
+        """Message from Receiptor that event at sn of pre has its receipts"""
+        self._receipted.add((pre, sn))
+        self.sweep()
+
+    def published(self, pre):
+        """Message from WitnessPublisher that TEL events of pre are published"""
+        self.step(self.rgy.published.add, pre)
+
+    @owned
     def incept(self, iserder, anc):
         """
         Create a registry with a registry inception event. Supports both single sig and multisig groups.
@@ -592,7 +605,7 @@ class Registrar(doing.DoDoer):
                                saider=diger)
 
             print("Waiting for TEL event witness receipts")
-            self.receiptor.msgs.append(dict(pre=anc.pre, sn=number.sn))
+            self.receiptor.receipt.defer(anc.pre, number.sn, done=self.me.receipted)
 
             self.rgy.reger.tpwe.add(keys=(registry.regk, rnum.qb64), val=(hab.kever.prefixer, number, diger))
 
@@ -604,11 +617,12 @@ class Registrar(doing.DoDoer):
             number = Number(sn=sn)
             diger = Diger(qb64=said)
 
-            self.counselor.start(prefixer=prefixer, number=number, diger=diger, ghab=hab)
+            self.counselor.counsel.defer(prefixer=prefixer, number=number, diger=diger, ghab=hab)
 
             print("Waiting for TEL registry vcp event multisig anchoring event")
             self.rgy.reger.tmse.add(keys=(registry.regk, rnum.qb64, registry.regd), val=(prefixer, number, diger))
 
+    @owned
     def issue(self, creder, iserder, anc):
         """
         Create and process the credential issuance TEL events on the given registry
@@ -634,7 +648,7 @@ class Registrar(doing.DoDoer):
             registry.anchorMsg(pre=vcid, regd=iserder.said, seqner=number, saider=diger)
 
             print("Waiting for TEL event witness receipts")
-            self.receiptor.msgs.append(dict(pre=hab.pre, sn=number.sn))
+            self.receiptor.receipt.defer(hab.pre, number.sn, done=self.me.receipted)
 
             self.rgy.reger.tpwe.add(keys=(vcid, rnum.qb64), val=(hab.kever.prefixer, number, diger))
 
@@ -646,11 +660,12 @@ class Registrar(doing.DoDoer):
             number = Number(sn=sn)
             diger = Diger(qb64=said)
 
-            self.counselor.start(prefixer=prefixer, number=number, diger=diger, ghab=hab)
+            self.counselor.counsel.defer(prefixer=prefixer, number=number, diger=diger, ghab=hab)
 
             print(f"Waiting for TEL iss event multisig anchoring event {number.sn}")
             self.rgy.reger.tmse.add(keys=(vcid, rnum.qb64, iserder.said), val=(prefixer, number, diger))
 
+    @owned
     def revoke(self, creder, rserder, anc):
         """
         Create and process the credential revocation TEL events on the given registry
@@ -678,7 +693,7 @@ class Registrar(doing.DoDoer):
             registry.anchorMsg(pre=vcid, regd=rserder.said, seqner=number, saider=diger)
 
             print("Waiting for TEL event witness receipts")
-            self.receiptor.msgs.append(dict(pre=hab.pre, sn=number.sn))
+            self.receiptor.receipt.defer(hab.pre, number.sn, done=self.me.receipted)
 
             self.rgy.reger.tpwe.add(keys=(vcid, rnum.qb64), val=(hab.kever.prefixer, number, diger))
             return vcid, rnum.sn
@@ -690,7 +705,7 @@ class Registrar(doing.DoDoer):
             number = Number(sn=sn)
             diger = Diger(qb64=said)
 
-            self.counselor.start(prefixer=prefixer, number=number, diger=diger, ghab=hab)
+            self.counselor.counsel.defer(prefixer=prefixer, number=number, diger=diger, ghab=hab)
 
             print(f"Waiting for TEL rev event multisig anchoring event {number.sn}")
             self.rgy.reger.tmse.add(keys=(vcid, rnum.qb64, rserder.said), val=(prefixer, number, diger))
@@ -721,47 +736,18 @@ class Registrar(doing.DoDoer):
         return ixn, prefixer, seqner, saider
 
     def complete(self, pre, sn=0):
-        """
-        Determine if registry event (inception, issuance, revocation, etc.) is finished validation.
-        A TEL event is complete when its underlying KEL event has been signed by all participants.
-
-        Parameters:
-            pre (str): qb64 identifier of registry event
-            sn (int): integer sequence number of regsitry event
+        """ Determine if registry event (inception, issuance, revocation, etc.) is finished validation.
+        See registered()
 
         Returns:
             bool: True means event has completed and is commited to database
         """
+        return registered(self.rgy, pre, sn)
 
-        seqner = Seqner(sn=sn)
-        said = self.rgy.reger.ctel.get(keys=(pre, seqner.qb64))
-        return said is not None and self.witPub.sent(said=pre)
-
-    def escrowDo(self, tymth, tock=1.0, **kwa):
-        """Process escrows of TEL events and their underlying KEL events waiting to be fully signed
-         and witnessed.
-
-        Steps involve:
-           1. Sending local event with sig to other participants
-           2. Waiting for signature threshold to be met.
-           3. If elected and delegated identifier, send complete event to delegator
-           4. If delegated, wait for delegator's anchor
-           5. If elected, send event to witnesses and collect receipts.
-           6. Otherwise, wait for fully receipted event
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value.  Default to 1.0 to slow down processing
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        while True:
-            self.processEscrows()
-            yield 0.5
+    def sweep(self):
+        """Process escrows, again every half second"""
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
     def processEscrows(self):
         """
@@ -785,12 +771,7 @@ class Registrar(doing.DoDoer):
             if kever.wits:
                 if len(wigers) == len(kever.wits):  # We have all of them, this event is finished
                     hab = self.hby.habs[prefixer.qb64]
-                    witnessed = False
-                    for cue in self.receiptor.cues:
-                        if cue["pre"] == hab.pre and cue["sn"] == number.sn:
-                            witnessed = True
-
-                    if not witnessed:
+                    if (hab.pre, number.sn) not in self._receipted:
                         continue
                 else:
                     continue
@@ -806,9 +787,11 @@ class Registrar(doing.DoDoer):
         from witnesses yet.  When receipting is complete, remove from escrow and cue up a message
         that the event is complete.
         """
+        from ..app.grouping import counseled  # dynamic to avoid circular
+
         for (regk, snq, regd), (prefixer, number, diger) in self.rgy.reger.tmse.getTopItemIter():  # multisig escrow
             try:
-                if not self.counselor.complete(prefixer, number, diger):
+                if not counseled(self.hby, prefixer, number, diger):
                     continue
             except ValidationError:
                 self.rgy.reger.tmse.rem(keys=(regk, snq, regd))
@@ -845,20 +828,18 @@ class Registrar(doing.DoDoer):
             print(f"Sending TEL events to witnesses")
             # Fire and forget the TEL event to the witnesses.  Consumers will have to query
             # to determine when the Witnesses have received the TEL events.
-            self.witPub.msgs.append(dict(pre=prefixer.qb64, said=regk, msg=tevt))
+            self.witPub.publish.defer(pre=prefixer.qb64, msg=tevt, done=self.me.published, said=regk)
             self.rgy.reger.ctel.put(keys=(regk, rnum.qb64), val=saider)  # idempotent
 
 
-class Credentialer(doing.DoDoer):
+class Credentialer(Actor):
     """
-    Credentialer is a DoDoer that manages credential creation, validation, issuance, and escrow
+    Credentialer is an Actor that manages credential creation, validation, issuance, and escrow
     for credential events. This includes ensuring KEL events underlying TEL events have all needed
     signatures and then disseminating the credential events to witnesses for receipting.
-
-    Doers:
-        escrowDo (doified function): Doer for processing credential escrows waiting for signatures
     """
 
+    Period = 0.5  # seconds between processing escrows
     def __init__(self, hby, rgy, registrar, verifier):
         """
         Initialize Credentialer instance.
@@ -866,16 +847,17 @@ class Credentialer(doing.DoDoer):
         Parameters:
             hby (Habery): instance of local controller's context
             rgy (Regery): instance of Regery for managing registries and TEL Tevery escrows
-            registrar (Registrar): Registrar used for checking TEL event completion (has all signatures)
+            registrar (ActorProxy): of Registrar that completes the TEL events
             verifier (Verifier): instance of Verifier for validating credentials against schemas
         """
+        super().__init__(db=hby.db)
         self.hby = hby
         self.rgy = rgy
         self.registrar = registrar
         self.verifier = verifier
-        doers = [doing.doify(self.escrowDo)]
 
-        super(Credentialer, self).__init__(doers=doers)
+    def opened(self):
+        self.sweep()
 
     def create(self, regname, recp: str, schema, source, rules, data, private: bool = False,
                private_credential_nonce: Optional[str] = None, private_subject_nonce: Optional[str] = None):
@@ -946,6 +928,7 @@ class Credentialer(doing.DoDoer):
 
         return True
 
+    @owned
     def issue(self, creder, serder):
         """ Issue the credential creder and handle witness propagation and communication
 
@@ -973,7 +956,7 @@ class Credentialer(doing.DoDoer):
         """
         for (said, snq), creder in self.rgy.reger.cmse.getTopItemIter():
             rseq = Seqner(qb64=snq)
-            if not self.registrar.complete(pre=said, sn=rseq.sn):
+            if not registered(self.rgy, pre=said, sn=rseq.sn):
                 continue
 
             saider = self.rgy.reger.saved.get(keys=said)
@@ -988,41 +971,54 @@ class Credentialer(doing.DoDoer):
 
     def complete(self, said):
         """
-        A credential event is complete when issued and sent to witnesses for receipting.
-        """
-        return self.rgy.reger.ccrd.get(keys=(said,)) is not None
-
-    def escrowDo(self, tymth, tock=1.0, **kwa):
-        """ Process escrows of credentials waiting to be completed.
-
-        Steps involve:
-           1. Sending local event with sig to other participants
-           2. Waiting for signature threshold to be met.
-           3. If elected and delegated identifier, send complete event to delegator
-           4. If delegated, wait for delegator's anchor
-           5. If elected, send event to witnesses and collect receipts.
-           6. Otherwise, wait for fully receipted event
+        Determine if credential event is finished validation. See credentialed()
 
         Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value.  Default to 1.0 to slow down processing
+            said (str): qb64 of credential
 
+        Returns:
+            bool: True means credential event is complete
         """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
+        return credentialed(self.rgy, said)
 
-        while True:
-            self.processEscrows()
-            yield 0.5
+    def sweep(self):
+        """Process escrows, again every half second"""
+        self.step(self.processEscrows)
+        self.later(self.Period, self.sweep)
 
     def processEscrows(self):
         """
         Process credential missing signature escrow.
         """
         self.processCredentialMissingSigEscrow()
+
+
+def registered(rgy, pre, sn=0):
+    """Determine if a registry or credential event is anchored, receipted and
+    published. Only reads, so usable as test for Habery.until
+
+    Parameters:
+        rgy (Regery): of the registry
+        pre (str): qb64 of registry or credential
+        sn (int): sequence number of event in the TEL of pre
+
+    Returns:
+        bool: True means complete"""
+    said = rgy.reger.ctel.get(keys=(pre, Seqner(sn=sn).qb64))
+    return said is not None and pre in rgy.published
+
+
+def credentialed(rgy, said):
+    """Determine if a credential is issued. Only reads, so usable as test for
+    Habery.until
+
+    Parameters:
+        rgy (Regery): of the registry
+        said (str): qb64 of credential
+
+    Returns:
+        bool: True means complete"""
+    return rgy.reger.ccrd.get(keys=(said,)) is not None
 
 
 def sendCredential(hby, hab, reger, postman, creder, recp):

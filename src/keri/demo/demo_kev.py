@@ -8,10 +8,10 @@ Utilities for demos
 import argparse
 import logging
 
-from hio.base import doing
-
 from .. import help
+from ..acting import engage
 from ..app import apping
+from ..db import Baser
 
 logger = help.ogler.getLogger()
 
@@ -39,13 +39,16 @@ def main():
 
     logger.info("\n******* Starting Demo ******")
 
-    conDoer = apping.Consoler()
-
-    tock = 1.03125
-    doist = doing.Doist(limit=0.0, tock=tock, real=True)
-    doist.do(doers=[conDoer])
-
-    return
+    db = Baser()
+    scribe = engage(db)
+    try:
+        apping.Consoler.start(db=db)
+        scribe.faulted.wait()
+        raise scribe.fault
+    except KeyboardInterrupt:
+        pass
+    finally:
+        db.close()
 
 
 if __name__ == "__main__":

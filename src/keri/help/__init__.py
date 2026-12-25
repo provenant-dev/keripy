@@ -13,7 +13,7 @@ import logging
 #  logggers via ogling.ogler.getLoggers(). May always change level and reopen log file
 #  if need be
 
-from hio.help import ogling
+from . import ogling
 
 # Custom TRACE log level configuration
 TRACE = 5              # TRACE (5) logging level value between DEBUG (10) and NOTSET (0)
@@ -28,6 +28,8 @@ logging.Logger.trace = trace
 #  want help.ogler always defined by default
 ogler = ogling.initOgler(prefix='keri', syslogged=False)  # inits once only on first import
 
+from .decking import Deck, Cues
+from .hicting import Hict, Mict
 from .helping import (nowUTC, nowIso8601, toIso8601, fromIso8601, sceil,
                       NonStringSequence, NonStringIterable,
                       isNonStringSequence, isNonStringIterable, isNamedtuple,

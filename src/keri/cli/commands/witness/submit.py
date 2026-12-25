@@ -5,12 +5,11 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
-from ...common import Parsery, setupHby, printIdentifier
+from ...common import Parsery, printIdentifier, existingHby
 
-from ....app import HaberyDoer, Receiptor, WitnessReceiptor, MailboxDirector
+from ....app import Receiptor, WitnessReceiptor, MailboxDirector
 from ....help import helping
 
 
@@ -41,83 +40,39 @@ def handler(args):
     Parameters:
         args(Namespace): arguments object from command line
     """
-
-    name = args.name
-    base = args.base
-    bran = args.bran
-    alias = args.alias
-    force = args.force
-
-    subDoer = SubmitDoer(name=name, base=base, alias=alias, bran=bran, force=force, authenticate=args.authenticate,
-                         endpoint=args.endpoint)
-
-    doers = [subDoer]
-    return doers
+    submit(name=args.name, base=args.base, alias=args.alias, bran=args.bran, force=args.force,
+           endpoint=args.endpoint, authenticate=args.authenticate)
 
 
-class SubmitDoer(doing.DoDoer):
-    """ DoDoer for creating a new identifier prefix and Hab with an alias.
+def submit(name, base, alias, bran, force, endpoint=False, authenticate=False):
+    """ Submit the latest event of an identifier to its witnesses and wait for receipts
+
+    Parameters:
+        name (str): name of the keystore
+        base (str): optional prefix to file location of the keystore
+        alias (str): of the identifier
+        bran (str): passcode of the keystore
+        force (bool): True means send all receipts to witnesses even when complete
+        endpoint (bool): True means use the receipts endpoint of witnesses
+        authenticate (bool): True means ask for an authentication code per witness
     """
+    with existingHby(name=name, base=base, bran=bran) as hby:
+        MailboxDirector.start(hby=hby, topics=['/receipt', "/replay", "/reply"])
 
-    def __init__(self, name, base, alias, bran, force, endpoint=False, authenticate=False):
-
-        hby = setupHby(name=name, base=base, bran=bran)
-        self.hbyDoer = HaberyDoer(habery=hby)  # setup doer
-        self.mbx = MailboxDirector(hby=hby, topics=['/receipt', "/replay", "/reply"])
-        self.alias = alias
-        self.hby = hby
-        self.force = force
-        self.endpoint = endpoint
-        self.authenticate = authenticate
-
-        doers = [self.hbyDoer, self.mbx, doing.doify(self.submitDo)]
-
-        super(SubmitDoer, self).__init__(doers=doers)
-
-    def submitDo(self, tymth, tock=0.0, **kwa):
-        """
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
-        hab = self.hby.habByName(name=self.alias)
+        hab = hby.habByName(name=alias)
         auths = {}
-        if self.authenticate:
+        if authenticate:
             for wit in hab.kever.wits:
                 code = input(f"Entire code for {wit}: ")
                 auths[wit] = f"{code}#{helping.nowIso8601()}"
 
-        if self.endpoint:
-            receiptor = Receiptor(hby=self.hby)
-            self.extend([receiptor])
+        if endpoint:
+            receiptor = Receiptor.start(hby=hby).proxy()
+            receiptor.receipt(hab.pre, sn=hab.kever.sn, auths=auths).get()
 
-            yield from receiptor.receipt(hab.pre, sn=hab.kever.sn, auths=auths)
-            self.remove([receiptor])
+        elif hab.kever.wits:
+            print("Waiting for witness receipts...")
+            receiptor = WitnessReceiptor.start(hby=hby, force=force, auths=auths).proxy()
+            receiptor.receipt(hab.pre).get()
 
-        else:
-            witDoer = WitnessReceiptor(hby=self.hby, force=self.force, auths=auths)
-            self.extend([witDoer])
-
-            if hab.kever.wits:
-                print("Waiting for witness receipts...")
-                witDoer.msgs.append(dict(pre=hab.pre))
-                while not witDoer.cues:
-                    _ = yield self.tock
-
-            self.remove([witDoer])
-
-        printIdentifier(self.hby, hab.pre)
-
-        toRemove = [self.hbyDoer, self.mbx]
-        self.remove(toRemove)
-
-        return
+        printIdentifier(hby, hab.pre)

@@ -1,0 +1,22 @@
+KERI Python (keripy), actor edition
+https://github.com/WebOfTrust/keripy
+
+This is a modified version of keripy, taken from commit
+6cef2311b7848f83cdecef44c9dfd174161e4408 of the repository above, by Samuel M. Smith
+and the keripy contributors. It is licensed, as is the original, under the Apache
+License 2.0. See LICENSE.
+
+What changed: the hio package and its coroutines are replaced by actors built on
+Pykka. See docs/actors.md. The git history shows which files changed.
+
+This software contains code derived from hio 0.7.24, https://github.com/WebOfTrust/hio,
+by Samuel M. Smith and the hio contributors, licensed under the Apache License 2.0:
+
+  src/keri/help/decking.py     from hio/help/decking.py
+  src/keri/help/hicting.py     from hio/help/hicting.py
+  src/keri/help/ogling.py      from hio/help/ogling.py
+  src/keri/help/filing.py      from hio/base/filing.py
+  src/keri/help/consoling.py   from hio/core/serial/serialing.py
+  src/keri/end/ending.py       class StaticSink, from hio/core/http/serving.py
+
+Each was changed for use here.

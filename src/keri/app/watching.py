@@ -8,8 +8,8 @@ import random
 from collections import namedtuple
 from dataclasses import dataclass
 
-from hio.base import doing
-from hio.help import decking, ogler
+from ..acting import Actor
+from ..help import Cues, Deck, ogler
 
 logger = ogler.getLogger()
 
@@ -64,8 +64,8 @@ class Adjudicator:
         """
         self.hby = hby
         self.hab = hab
-        self.msgs = msgs if msgs is not None else decking.Deck()
-        self.cues = cues if cues is not None else decking.Deck()
+        self.msgs = msgs if msgs is not None else Deck()
+        self.cues = cues if cues is not None else Cues()
 
     def performAdjudications(self):
         """ Process loop of existing messages requesting key state adjudication """
@@ -160,21 +160,23 @@ class Adjudicator:
                         f"{len(watchers)} total) watchers that responded")
 
 
-class AdjudicationDoer(doing.Doer):
-    """ Doer class responsible for process adjudication requests in an Adjudicator's msgs """
+class AdjudicationActor(Actor):
+    """Actor that performs adjudications of an Adjudicator"""
 
     def __init__(self, adjudicator):
-        """ Create instance of Doer for performing key state adjudications """
+        """
+        Parameters:
+            adjudicator (Adjudicator): Performer of the adjudication process"""
+        super().__init__(db=adjudicator.hby.db)
         self.adjudicator = adjudicator
-        super(AdjudicationDoer, self).__init__()
 
-    def recur(self, tyme):
-        """ Perform one pass over all adjudication requests
+    def adjudicate(self, watched, toad=None):
+        """Compare the key state of watched as reported by its watchers
 
         Parameters:
-            tyme (float): relative cycle time
-            """
-        self.adjudicator.performAdjudications()
+            watched (str): qb64 AID
+            toad (int|None): threshold of watchers that must agree"""
+        self.step(self.adjudicator.adjudicate, watched, toad)
 
 
 def diffState(wit, preksn, witksn):

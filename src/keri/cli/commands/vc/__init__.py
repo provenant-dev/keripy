@@ -6,8 +6,7 @@ keri.app.cli.commands.vc package
 
 """
 
-from .create import CredentialIssuer
-from .export import export_credentials, ExportDoer
-from .import_ import ImportDoer
-from .list import ListDoer
-from .revoke import RevokeDoer
+from .create import issue
+from .export import export_credentials, Exporter
+from .import_ import importFile
+from .list import listCredentials

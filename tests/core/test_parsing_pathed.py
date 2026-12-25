@@ -4,7 +4,7 @@ tests.core.test_eventing module
 
 """
 
-from hio.help import decking, ogler
+from keri.help import Deck, ogler
 
 from keri.kering import Vrsn_1_0, Ilks, Kinds
 from keri.core import Salter, Parser, exchange
@@ -21,8 +21,8 @@ def test_pathed_material(mockHelpingNowUTC):
         local = True
 
         def __init__(self):
-            self.msgs = decking.Deck()
-            self.atcs = decking.Deck()
+            self.msgs = Deck()
+            self.atcs = Deck()
 
         def handle(self, serder, attachments=None):
             self.msgs.append(serder)

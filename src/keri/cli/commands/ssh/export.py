@@ -11,8 +11,7 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import Parsery, existingHby, aliasInput
 
@@ -30,16 +29,13 @@ parser.add_argument("--username", help="override file name for the key to export
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(export, **kwa)]
+    export(args)
 
 
-def export(tymth, tock=0.0, **opts):
+def export(args):
     """ Command line status handler
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     alias = args.alias
     base = args.base

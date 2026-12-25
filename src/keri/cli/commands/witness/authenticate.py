@@ -8,14 +8,15 @@ import argparse
 import json
 
 import qrcode
-from hio.base import doing
-from hio.help import Hict, ogler
+from ....help import Hict, ogler
 
-from ...common import Parsery, setupHby
+from ...common import Parsery, contactPrefix, existingHab
 
-from ....app import Clienter, Organizer, httpClient, CESR_DESTINATION_HEADER
+from ....app import httpClient, CESR_DESTINATION_HEADER
 
 from ....core import Matter
+from ....app.clienting import formData
+from ....acting import halt
 
 
 logger = ogler.getLogger()
@@ -31,116 +32,64 @@ parser.add_argument("--url-only", '-u', dest="url", help="display only the URL (
 
 
 def auth(args):
-    """ Command line handler for authenticating  against a witness by retrieving the secret or a TOTP
+    """ Command line handler for enrolling for two factor authentication at a witness """
+    enroll(name=args.name, alias=args.alias, base=args.base, bran=args.bran,
+           witness=args.witness, urlOnly=args.url)
+
+
+def enroll(name, alias, base, bran, witness, urlOnly):
+    """ Get a time based one time passcode (TOTP) secret from a witness and print it as
+    otpauth URL
 
     Parameters:
-        args(Namespace): parsed command line arguments
-
+        name (str): name of the keystore
+        alias (str): of the local identifier
+        base (str): optional prefix to file location of the keystore
+        bran (str): passcode of the keystore
+        witness (str): contact alias or qb64 identifier prefix of the witness
+        urlOnly (bool): True means do not print a QR code of the URL too
     """
-
-    ed = AuthDoer(name=args.name,
-                  alias=args.alias,
-                  base=args.base,
-                  bran=args.bran,
-                  witness=args.witness,
-                  urlOnly=args.url)
-    return [ed]
-
-
-class AuthDoer(doing.DoDoer):
-
-    def __init__(self, name, alias, base, bran, witness, urlOnly):
-        self.hby = setupHby(name=name, base=base, bran=bran)
-        self.hab = self.hby.habByName(alias)
-        self.org = Organizer(hby=self.hby)
-        self.urlOnly = urlOnly
-
-        if witness in self.hby.kevers:
-            wit = witness
-        else:
-            wit = self.org.findExact("alias", witness)
-            if len(wit) == 0:
-                raise ValueError(f"no contact found with alias {witness!r}")
-            if len(wit) > 1:
-                raise ValueError(f"multiple contacts match alias {witness!r}, use prefix instead")
-            wit = wit[0]['id']
-
+    with existingHab(name=name, alias=alias, base=base, bran=bran) as (hby, hab):
+        wit = contactPrefix(hby, witness)
         if not wit:
             raise ValueError(f"unknown witness {witness}")
 
-        self.witness = wit
-        self.clienter = Clienter()
-        doers = [doing.doify(self.authDo), self.clienter]
-
-        super(AuthDoer, self).__init__(doers=doers)
-
-    def authDo(self, tymth, tock=0.0, **kwa):
-        """ Export credential from store and any related material
-
-        Parameters:
-            tymth (function): injected function wrapper closure returned by .tymen() of
-                Tymist instance. Calling tymth() returns associated Tymist .tyme.
-            tock (float): injected initial tock value
-
-        Returns:
-            doifiable Doist compatible generator method
-
-        """
-        # enter context
-        self.wind(tymth)
-        self.tock = tock
-        _ = (yield self.tock)
-
         body = bytearray()
-        for msg in self.hab.db.clonePreIter(pre=self.hab.pre, version=self.hab.kever.serder.pvrsn):
+        for msg in hab.db.clonePreIter(pre=hab.pre, version=hab.kever.serder.pvrsn):
             body.extend(msg)
 
-        fargs = dict([("kel", body.decode("utf-8"))])
+        fields = dict(kel=body.decode("utf-8"))
 
-        if self.hab.kever.delegated:
+        if hab.kever.delegated:
             delkel = bytearray()
-            dkever = self.hab.kevers[self.hab.kever.delpre]
-            for msg in self.hab.db.clonePreIter(self.hab.kever.delpre,
-                                                version=dkever.serder.pvrsn):
+            dkever = hab.kevers[hab.kever.delpre]
+            for msg in hab.db.clonePreIter(hab.kever.delpre,
+                                           version=dkever.serder.pvrsn):
                 delkel.extend(msg)
 
-            fargs['delkel'] = delkel.decode("utf-8")
+            fields['delkel'] = delkel.decode("utf-8")
 
-        headers = (Hict([
-            ("Content-Type", "multipart/form-data"),
-            (CESR_DESTINATION_HEADER, self.witness)
-        ]))
+        contentType, form = formData(fields)
+        client = httpClient(hab, wit)
+        try:
+            rep = client.request(method="POST", path=f"{client.path.get()}/aids",
+                                 headers=Hict([("Content-Type", contentType),
+                                               (CESR_DESTINATION_HEADER, wit)]),
+                                 body=form).get()
+        finally:
+            halt(client)
 
-        client, clientDoer = httpClient(self.hab, self.witness)
-        self.extend([clientDoer])
-
-        client.request(
-            method="POST",
-            path=f"{client.requester.path}/aids",
-            headers=headers,
-            fargs=fargs
-        )
-        while not client.responses:
-            yield self.tock
-
-        rep = client.respond()
-        if rep.status == 200:
-            data = json.loads(rep.body)
-
-            totp = data["totp"]
-            m = Matter(qb64=totp)  # refactor this to use cipher
-            d = Matter(qb64=self.hab.decrypt(ser=m.raw))
-            otpurl = f"otpauth://totp/KERIpy:{self.witness}?secret={d.raw.decode('utf-8')}&issuer=KERIpy"
-
-            if not self.urlOnly:
-                qr = qrcode.QRCode()
-                qr.add_data(otpurl)
-
-                qr.print_ascii()
-
-            print(otpurl)
-
-        else:
+        if rep.status != 200:
             raise ValueError(rep.body)
 
-        self.remove([clientDoer, self.clienter])
+        data = json.loads(rep.body)
+        m = Matter(qb64=data["totp"])  # refactor this to use cipher
+        d = Matter(qb64=hab.decrypt(ser=m.raw))
+        otpurl = f"otpauth://totp/KERIpy:{wit}?secret={d.raw.decode('utf-8')}&issuer=KERIpy"
+
+        if not urlOnly:
+            qr = qrcode.QRCode()
+            qr.add_data(otpurl)
+            qr.print_ascii()
+
+        print(otpurl)

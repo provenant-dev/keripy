@@ -6,8 +6,6 @@ keri.kli.commands module
 """
 import argparse
 
-from hio.base import doing
-
 from ..common import existing
 from ..common.parsing import Parsery
 
@@ -26,14 +24,10 @@ def list_identifiers(args):
     """ Command line list handler
 
     """
-    kwa = dict(args=args)
-    return [doing.doify(ids, **kwa)]
+    ids(args)
 
 
-def ids(tymth, tock=0.0, **opts):
-    _ = (yield tock)
-
-    args = opts["args"]
+def ids(args):
     name = args.name
     base = args.base
     bran = args.bran

@@ -6,8 +6,7 @@ keri.kli.commands.contacts.rename module
 """
 import argparse
 
-from hio.base import doing
-from hio.help import ogler
+from ....help import ogler
 
 from ...common import existingHby
 
@@ -31,16 +30,13 @@ parser.add_argument('--alias', help='new alias to set', required=True)
 
 
 def handler(args):
-    kwa = dict(args=args)
-    return [doing.doify(rename, **kwa)]
+    rename(args)
 
 
-def rename(tymth, tock=0.0, **opts):
+def rename(args):
     """ Command line handler for renaming a contact alias
 
     """
-    _ = (yield tock)
-    args = opts["args"]
     name = args.name
     base = args.base
     bran = args.bran
